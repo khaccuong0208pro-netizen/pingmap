@@ -1,24 +1,24 @@
 -- =============================================================================
--- PingMap — Supabase PostgreSQL Schema (Free Tier Ready)
--- Chay file nay trong Supabase Dashboard -> SQL Editor -> Run
+-- PingMap — Supabase PostgreSQL Schema v2 (2-Way QR Pairing + Zero Auth Friction)
+-- Huong dan: Supabase Dashboard -> SQL Editor -> New query -> Dan toan bo -> Run
 -- =============================================================================
 
 create extension if not exists "pgcrypto";
 
--- 1. Ho so tai khoan (moi tai khoan 1 profile + 1 ma QR rieng co dinh)
+-- 1. Ho so tai khoan (moi thiet bi 1 UUID + 1 ma QR rieng co dinh)
 create table if not exists public.profiles (
-  id uuid primary key default gen_random_uuid(),
-  account_code text unique not null,           -- Vi du: PING-849201
-  qr_secret text not null,                     -- Ma bao mat co the reset khi can
-  display_name text not null default 'Nguoi dung',
+  id uuid primary key,
+  account_code text unique not null,
+  qr_secret text not null,
+  display_name text not null default 'Tai khoan cua toi',
   avatar_text text not null default 'PM',
   avatar_color text not null default '#2563eb',
   avatar_url text,
-  share_policy text not null default 'always'  -- 'always' | 'while_using'
+  share_policy text not null default 'always'
     check (share_policy in ('always', 'while_using')),
   allow_history_view boolean not null default true,
   bg_enabled boolean not null default true,
-  bg_mode text not null default 'smart'        -- 'smart' | 'high' | 'ghost'
+  bg_mode text not null default 'smart'
     check (bg_mode in ('smart', 'high', 'ghost')),
   last_lat double precision,
   last_lng double precision,
@@ -30,7 +30,7 @@ create table if not exists public.profiles (
   updated_at timestamptz not null default now()
 );
 
--- 2. Ket ban 2 chieu qua quet ma QR
+-- 2. Ket ban 2 chieu qua quet ma QR (A <-> B)
 create table if not exists public.friendships (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references public.profiles(id) on delete cascade,
@@ -53,7 +53,7 @@ create table if not exists public.location_points (
 create index if not exists idx_loc_user_time
   on public.location_points (user_id, recorded_at desc);
 
--- 4. Diem dung do (o dau, gio nao, o bao lau — luu toi da 30 ngay)
+-- 4. Diem dung do (o dau, gio nao, o bao lau — toi da 30 ngay)
 create table if not exists public.stay_points (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references public.profiles(id) on delete cascade,
@@ -83,7 +83,44 @@ create table if not exists public.chat_messages (
 create index if not exists idx_chat_pair_time
   on public.chat_messages (sender_id, receiver_id, created_at desc);
 
--- 6. Ham don du lieu cu hon 30 ngay (tu dong chay neu bat pg_cron)
+-- 6. Ham RPC ghep doi ban be 2 CHIEU tu dong khi quet ma QR
+-- Khi B quet ma QR cua A -> he thong tu dong chen ca (B -> A) va (A -> B)
+create or replace function public.pair_friends_by_qr(
+  p_scanner_id uuid,
+  p_target_code text,
+  p_target_secret text default ''
+)
+returns setof public.profiles
+language plpgsql
+security definer
+as $$
+declare
+  v_target_id uuid;
+begin
+  select id into v_target_id
+    from public.profiles
+   where upper(account_code) = upper(trim(p_target_code))
+     and (coalesce(trim(p_target_secret), '') = '' or qr_secret = trim(p_target_secret))
+   limit 1;
+
+  if v_target_id is null then
+    raise exception 'Khong tim thay tai khoan % hoac ma bao mat QR da doi.', p_target_code;
+  end if;
+
+  if v_target_id = p_scanner_id then
+    raise exception 'Khong the tu quet ma QR cua chinh minh.';
+  end if;
+
+  -- Chen 2 chieu dong thoi: B co A va A cung tu dong co B
+  insert into public.friendships (user_id, friend_id)
+  values (p_scanner_id, v_target_id), (v_target_id, p_scanner_id)
+  on conflict (user_id, friend_id) do nothing;
+
+  return query select * from public.profiles where id = v_target_id;
+end;
+$$;
+
+-- 7. Ham don du lieu cu hon 30 ngay
 create or replace function public.cleanup_older_than_30_days()
 returns void
 language plpgsql
@@ -97,54 +134,56 @@ begin
 end;
 $$;
 
--- Neu project Supabase cua ban co bat extension pg_cron, bo comment 2 dong duoi:
--- select cron.schedule('pingmap-30day-cleanup', '0 3 * * *', $$select public.cleanup_older_than_30_days();$$);
+-- 8. Bat Realtime (an toan neu chay lai nhieu lan)
+do $$
+begin
+  begin
+    alter publication supabase_realtime add table public.profiles;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.friendships;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.chat_messages;
+  exception when duplicate_object then null;
+  end;
+end $$;
 
--- 7. Bat Realtime cho ban do & chat
-alter publication supabase_realtime add table public.profiles;
-alter publication supabase_realtime add table public.chat_messages;
-
--- 8. Row Level Security co ban (cho phep nhom ban be da dang nhap truy cap)
+-- 9. Cap quyen cho role anon/authenticated (phu hop project Supabase ca nhan dung rieng)
 alter table public.profiles enable row level security;
 alter table public.friendships enable row level security;
 alter table public.location_points enable row level security;
 alter table public.stay_points enable row level security;
 alter table public.chat_messages enable row level security;
 
-create policy "profiles_read_all_auth" on public.profiles
-  for select using (auth.role() = 'authenticated');
-create policy "profiles_upsert_own" on public.profiles
-  for all using (auth.uid() = id) with check (auth.uid() = id);
+drop policy if exists "profiles_read_all_auth" on public.profiles;
+drop policy if exists "profiles_upsert_own" on public.profiles;
+drop policy if exists "profiles_open_personal" on public.profiles;
+create policy "profiles_open_personal" on public.profiles
+  for all to anon, authenticated using (true) with check (true);
 
-create policy "friendships_own" on public.friendships
-  for all using (auth.uid() = user_id or auth.uid() = friend_id)
-  with check (auth.uid() = user_id or auth.uid() = friend_id);
+drop policy if exists "friendships_own" on public.friendships;
+drop policy if exists "friendships_open_personal" on public.friendships;
+create policy "friendships_open_personal" on public.friendships
+  for all to anon, authenticated using (true) with check (true);
 
--- Chi xem duoc lich su cua minh hoac ban be da BAT allow_history_view = true
-create policy "loc_read_allowed" on public.location_points
-  for select using (
-    auth.uid() = user_id
-    or exists (
-      select 1 from public.profiles p
-      join public.friendships f on f.friend_id = p.id and f.user_id = auth.uid()
-      where p.id = location_points.user_id and p.allow_history_view = true
-    )
-  );
-create policy "loc_insert_own" on public.location_points
-  for insert with check (auth.uid() = user_id);
+drop policy if exists "loc_read_allowed" on public.location_points;
+drop policy if exists "loc_insert_own" on public.location_points;
+drop policy if exists "loc_open_personal" on public.location_points;
+create policy "loc_open_personal" on public.location_points
+  for all to anon, authenticated using (true) with check (true);
 
-create policy "stay_read_allowed" on public.stay_points
-  for select using (
-    auth.uid() = user_id
-    or exists (
-      select 1 from public.profiles p
-      join public.friendships f on f.friend_id = p.id and f.user_id = auth.uid()
-      where p.id = stay_points.user_id and p.allow_history_view = true
-    )
-  );
-create policy "stay_write_own" on public.stay_points
-  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "stay_read_allowed" on public.stay_points;
+drop policy if exists "stay_write_own" on public.stay_points;
+drop policy if exists "stay_open_personal" on public.stay_points;
+create policy "stay_open_personal" on public.stay_points
+  for all to anon, authenticated using (true) with check (true);
 
-create policy "chat_participants" on public.chat_messages
-  for all using (auth.uid() = sender_id or auth.uid() = receiver_id)
-  with check (auth.uid() = sender_id);
+drop policy if exists "chat_participants" on public.chat_messages;
+drop policy if exists "chat_open_personal" on public.chat_messages;
+create policy "chat_open_personal" on public.chat_messages
+  for all to anon, authenticated using (true) with check (true);
+
+grant execute on function public.pair_friends_by_qr(uuid, text, text) to anon, authenticated;
