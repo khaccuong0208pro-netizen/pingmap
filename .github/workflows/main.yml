@@ -1,0 +1,92 @@
+name: Build PingMap APK & Unsigned IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate fresh Android wrapper & apply PingMap permissions
+        run: |
+          flutter create . --platforms=android --org com.pingmap --project-name pingmap
+          python3 native_overlays/android/patch_android.py
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          flutter build apk --release \
+            --dart-define=SUPABASE_URL="$SUPABASE_URL" \
+            --dart-define=SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY"
+          cp build/app/outputs/flutter-apk/app-release.apk PingMap-Android.apk
+
+      - name: Upload PingMap-Android.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: PingMap-Android-APK
+          path: PingMap-Android.apk
+          retention-days: 30
+
+  build-ios-unsigned-ipa:
+    name: Build iOS Unsigned IPA (ready to self-sign)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate fresh iOS wrapper, Podfile & apply PingMap Info.plist
+        run: |
+          flutter create . --platforms=ios --org com.pingmap --project-name pingmap
+          flutter pub get
+          flutter build ios --config-only --no-codesign || true
+          python3 native_overlays/ios/patch_ios_plist.py
+          cd ios && pod install --repo-update && cd ..
+
+      - name: Build iOS Release (No Codesign) & Package Unsigned IPA
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          flutter build ios --release --no-codesign \
+            --dart-define=SUPABASE_URL="$SUPABASE_URL" \
+            --dart-define=SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY"
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r -9 PingMap-iOS-Unsigned.ipa Payload
+          ls -lh PingMap-iOS-Unsigned.ipa
+
+      - name: Upload PingMap-iOS-Unsigned.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: PingMap-iOS-Unsigned-IPA
+          path: PingMap-iOS-Unsigned.ipa
+          retention-days: 30
