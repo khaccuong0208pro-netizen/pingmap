@@ -1,4 +1,4 @@
-name: Build PingMap APK & Unsigned IPA
+name: Build PingMap IPA then APK (Sequential)
 
 on:
   push:
@@ -6,65 +6,30 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Chọn bản cần build (ipa / apk / both)'
+        description: 'Chọn bản cần build (both / ipa / apk)'
         required: true
-        default: 'ipa'
+        default: 'both'
         type: choice
         options:
+          - both
           - ipa
           - apk
-          - both
+      mac_runner:
+        description: 'Máy Mac build iOS (nếu kẹt hãy đổi sang máy khác)'
+        required: true
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-latest
 
 jobs:
-  build-android-apk:
-    name: Build Android APK
-    if: inputs.target == 'apk' || inputs.target == 'both'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Setup Java 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Setup Flutter (stable)
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-
-      - name: Generate fresh Android wrapper & apply PingMap permissions
-        run: |
-          flutter create . --platforms=android --org com.pingmap --project-name pingmap
-          python3 native_overlays/android/patch_android.py
-
-      - name: Install dependencies
-        run: flutter pub get
-
-      - name: Build Release APK
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
-        run: |
-          flutter build apk --release \
-            --dart-define=SUPABASE_URL="$SUPABASE_URL" \
-            --dart-define=SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY"
-          cp build/app/outputs/flutter-apk/app-release.apk PingMap-Android.apk
-
-      - name: Upload PingMap-Android.apk
-        uses: actions/upload-artifact@v4
-        with:
-          name: PingMap-Android-APK
-          path: PingMap-Android.apk
-          retention-days: 30
-
+  # BƯỚC 1: Chạy iOS IPA trước
   build-ios-unsigned-ipa:
-    name: Build iOS Unsigned IPA (ready to self-sign)
+    name: 1. Build iOS Unsigned IPA
     if: github.event_name == 'push' || inputs.target == 'ipa' || inputs.target == 'both'
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.mac_runner || 'macos-15' }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -105,4 +70,51 @@ jobs:
         with:
           name: PingMap-iOS-Unsigned-IPA
           path: PingMap-iOS-Unsigned.ipa
+          retention-days: 30
+
+  # BƯỚC 2: Xong iOS mới chạy tiếp Android APK
+  build-android-apk:
+    name: 2. Build Android APK
+    needs: build-ios-unsigned-ipa
+    if: always() && (github.event_name == 'push' || inputs.target == 'apk' || inputs.target == 'both')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate fresh Android wrapper & apply PingMap permissions
+        run: |
+          flutter create . --platforms=android --org com.pingmap --project-name pingmap
+          python3 native_overlays/android/patch_android.py
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          flutter build apk --release \
+            --dart-define=SUPABASE_URL="$SUPABASE_URL" \
+            --dart-define=SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY"
+          cp build/app/outputs/flutter-apk/app-release.apk PingMap-Android.apk
+
+      - name: Upload PingMap-Android.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: PingMap-Android-APK
+          path: PingMap-Android.apk
           retention-days: 30
