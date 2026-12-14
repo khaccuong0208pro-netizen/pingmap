@@ -117,7 +117,8 @@ create policy "profiles_upsert_own" on public.profiles
   for all using (auth.uid() = id) with check (auth.uid() = id);
 
 create policy "friendships_own" on public.friendships
-  for all using (auth.uid() = user_id or auth.uid() = friend_id);
+  for all using (auth.uid() = user_id or auth.uid() = friend_id)
+  with check (auth.uid() = user_id or auth.uid() = friend_id);
 
 -- Chi xem duoc lich su cua minh hoac ban be da BAT allow_history_view = true
 create policy "loc_read_allowed" on public.location_points

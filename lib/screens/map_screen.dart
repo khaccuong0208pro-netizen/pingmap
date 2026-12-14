@@ -45,6 +45,9 @@ class _MapScreenState extends State<MapScreen> {
 
   void _onControllerUpdate() {
     if (!mounted) return;
+    if (c.consumeAutoCenterRequest()) {
+      _mapController.move(c.myPosition, 16.2);
+    }
     if (c.focusFriendIdOnMap != null) {
       final fid = c.focusFriendIdOnMap!;
       c.focusFriendIdOnMap = null;
@@ -81,196 +84,301 @@ class _MapScreenState extends State<MapScreen> {
     _mapController.move(mid, 14.0);
   }
 
+  Future<void> _confirmDeleteFriend(
+    FriendItem friend, {
+    VoidCallback? onDeleted,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Xóa bạn bè'),
+        content: Text(
+          'Bạn có chắc muốn xóa ${friend.name} khỏi danh sách bạn bè? Hai người sẽ ngừng chia sẻ vị trí với nhau.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Xóa bạn'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await c.removeFriend(friend.id);
+      if (mounted) {
+        setState(() {
+          if (_selectedId == friend.id) _selectedId = 'me';
+          if (_routeTarget?.id == friend.id) {
+            _routeTarget = null;
+            _routes = [];
+          }
+        });
+        onDeleted?.call();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Đã xóa ${friend.name} khỏi danh sách bạn bè.')),
+        );
+      }
+    }
+  }
+
   void _openFriendsListSheet() {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       builder: (ctx) {
-        return DraggableScrollableSheet(
-          expand: false,
-          initialChildSize: 0.72,
-          minChildSize: 0.45,
-          maxChildSize: 0.92,
-          builder: (_, scrollCtrl) {
-            return Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Danh sách bạn bè (${c.friends.length})',
-                              style: const TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            const Text(
-                              'Nhấn "Tìm đường" để chọn Apple Maps hoặc Google Maps',
-                              style: TextStyle(fontSize: 12),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (c.profile.defaultExternalMap != null)
-                        TextButton(
-                          onPressed: () {
-                            c.setDefaultExternalMap(null);
-                            Navigator.pop(ctx);
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text(
-                                  'Đã đặt lại: Luôn hỏi chọn Apple Maps / Google Maps',
-                                ),
-                              ),
-                            );
-                          },
-                          child: const Text('Hỏi lại'),
-                        ),
-                      IconButton(
-                        icon: const Icon(Icons.close),
-                        onPressed: () => Navigator.pop(ctx),
-                      ),
-                    ],
-                  ),
-                ),
-                const Divider(height: 1),
-                Expanded(
-                  child: ListView.separated(
-                    controller: scrollCtrl,
-                    padding: const EdgeInsets.all(12),
-                    itemCount: c.friends.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 10),
-                    itemBuilder: (_, idx) {
-                      final f = c.friends[idx];
-                      final dist = AppController.formatDistance(
-                        c.distanceMetersTo(f.position),
-                      );
-                      return Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: Theme.of(ctx).colorScheme.surfaceContainerLow,
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: Theme.of(ctx).colorScheme.outlineVariant,
-                          ),
-                        ),
-                        child: Column(
-                          children: [
-                            Row(
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.72,
+              minChildSize: 0.45,
+              maxChildSize: 0.92,
+              builder: (_, scrollCtrl) {
+                return Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                CircleAvatar(
-                                  radius: 22,
-                                  backgroundColor: f.color,
-                                  child: Text(
-                                    f.shortLabel,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.bold,
-                                    ),
+                                Text(
+                                  'Danh sách bạn bè (${c.friends.length})',
+                                  style: const TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.bold,
                                   ),
                                 ),
-                                const SizedBox(width: 12),
-                                Expanded(
+                                const Text(
+                                  'Tìm đường (Apple/Google Maps) hoặc quản lý bạn bè',
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (c.profile.defaultExternalMap != null)
+                            TextButton(
+                              onPressed: () {
+                                c.setDefaultExternalMap(null);
+                                Navigator.pop(ctx);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Đã đặt lại: Luôn hỏi chọn Apple Maps / Google Maps',
+                                    ),
+                                  ),
+                                );
+                              },
+                              child: const Text('Hỏi lại'),
+                            ),
+                          IconButton(
+                            icon: const Icon(Icons.close),
+                            onPressed: () => Navigator.pop(ctx),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: c.friends.isEmpty
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(24),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Text('👥',
+                                        style: TextStyle(fontSize: 40)),
+                                    const SizedBox(height: 8),
+                                    const Text(
+                                      'Chưa có bạn bè nào',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 15,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    FilledButton.icon(
+                                      icon: const Icon(Icons.qr_code_scanner,
+                                          size: 18),
+                                      label: const Text('Quét mã QR thêm bạn'),
+                                      onPressed: () {
+                                        Navigator.pop(ctx);
+                                        c.switchTab(2);
+                                      },
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : ListView.separated(
+                              controller: scrollCtrl,
+                              padding: const EdgeInsets.all(12),
+                              itemCount: c.friends.length,
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(height: 10),
+                              itemBuilder: (_, idx) {
+                                final f = c.friends[idx];
+                                final dist = AppController.formatDistance(
+                                  c.distanceMetersTo(f.position),
+                                );
+                                return Container(
+                                  padding: const EdgeInsets.all(12),
+                                  decoration: BoxDecoration(
+                                    color: Theme.of(ctx)
+                                        .colorScheme
+                                        .surfaceContainerLow,
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(
+                                      color: Theme.of(ctx)
+                                          .colorScheme
+                                          .outlineVariant,
+                                    ),
+                                  ),
                                   child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
                                     children: [
                                       Row(
                                         children: [
-                                          Expanded(
+                                          CircleAvatar(
+                                            radius: 22,
+                                            backgroundColor: f.color,
                                             child: Text(
-                                              f.name,
+                                              f.shortLabel,
                                               style: const TextStyle(
+                                                color: Colors.white,
                                                 fontWeight: FontWeight.bold,
-                                                fontSize: 14,
                                               ),
                                             ),
                                           ),
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 8,
-                                              vertical: 3,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color: Theme.of(ctx)
-                                                  .colorScheme
-                                                  .secondaryContainer,
-                                              borderRadius:
-                                                  BorderRadius.circular(99),
-                                            ),
-                                            child: Text(
-                                              'Cách $dist',
-                                              style: const TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.bold,
-                                              ),
+                                          const SizedBox(width: 12),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Row(
+                                                  children: [
+                                                    Expanded(
+                                                      child: Text(
+                                                        f.name,
+                                                        style: const TextStyle(
+                                                          fontWeight:
+                                                              FontWeight.bold,
+                                                          fontSize: 14,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    Container(
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 3,
+                                                      ),
+                                                      decoration: BoxDecoration(
+                                                        color: Theme.of(ctx)
+                                                            .colorScheme
+                                                            .secondaryContainer,
+                                                        borderRadius:
+                                                            BorderRadius
+                                                                .circular(99),
+                                                      ),
+                                                      child: Text(
+                                                        'Cách $dist',
+                                                        style: const TextStyle(
+                                                          fontSize: 12,
+                                                          fontWeight:
+                                                              FontWeight.bold,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  f.moving
+                                                      ? '🏍️ ${f.speedKmh.round()} km/h • ${f.placeName}'
+                                                      : '📍 ${f.placeName} • ${f.stayText}',
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: const TextStyle(
+                                                      fontSize: 12),
+                                                ),
+                                              ],
                                             ),
                                           ),
                                         ],
                                       ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        f.moving
-                                            ? '🏍️ ${f.speedKmh.round()} km/h • ${f.placeName}'
-                                            : '📍 ${f.placeName} • ${f.stayText}',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontSize: 12),
+                                      const SizedBox(height: 10),
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: FilledButton.icon(
+                                              icon: const Icon(Icons.directions,
+                                                  size: 16),
+                                              label: const Text(
+                                                'Tìm đường',
+                                                style: TextStyle(fontSize: 12),
+                                              ),
+                                              onPressed: () {
+                                                Navigator.pop(ctx);
+                                                ExternalMapsService
+                                                    .showNavigationChooser(
+                                                  context: context,
+                                                  controller: c,
+                                                  friend: f,
+                                                  onChooseInAppRoutes: () =>
+                                                      _openInAppRoutes(f),
+                                                );
+                                              },
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          OutlinedButton(
+                                            onPressed: () {
+                                              Navigator.pop(ctx);
+                                              setState(() => _selectedId = f.id);
+                                              _mapController.move(
+                                                  f.position, 15.8);
+                                            },
+                                            child: const Text(
+                                              'Xem Map',
+                                              style: TextStyle(fontSize: 12),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 4),
+                                          IconButton(
+                                            tooltip: 'Xóa bạn bè',
+                                            icon: const Icon(
+                                              Icons.person_remove_outlined,
+                                              color: Colors.red,
+                                            ),
+                                            onPressed: () =>
+                                                _confirmDeleteFriend(
+                                              f,
+                                              onDeleted: () =>
+                                                  setSheetState(() {}),
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ],
                                   ),
-                                ),
-                              ],
+                                );
+                              },
                             ),
-                            const SizedBox(height: 10),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: FilledButton.icon(
-                                    icon: const Icon(Icons.directions, size: 16),
-                                    label: const Text(
-                                      'Tìm đường',
-                                      style: TextStyle(fontSize: 12),
-                                    ),
-                                    onPressed: () {
-                                      Navigator.pop(ctx);
-                                      ExternalMapsService.showNavigationChooser(
-                                        context: context,
-                                        controller: c,
-                                        friend: f,
-                                        onChooseInAppRoutes: () =>
-                                            _openInAppRoutes(f),
-                                      );
-                                    },
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                OutlinedButton(
-                                  onPressed: () {
-                                    Navigator.pop(ctx);
-                                    setState(() => _selectedId = f.id);
-                                    _mapController.move(f.position, 15.8);
-                                  },
-                                  child: const Text(
-                                    'Xem Map',
-                                    style: TextStyle(fontSize: 12),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
+                    ),
+                  ],
+                );
+              },
             );
           },
         );
@@ -466,7 +574,7 @@ class _MapScreenState extends State<MapScreen> {
           mapController: _mapController,
           options: MapOptions(
             initialCenter: c.myPosition,
-            initialZoom: 14.4,
+            initialZoom: c.hasRealGpsFix ? 16.0 : 5.8,
             minZoom: 4,
             maxZoom: 18.5,
           ),
@@ -578,12 +686,15 @@ class _MapScreenState extends State<MapScreen> {
         // Recenter FAB
         Positioned(
           right: 12,
-          bottom: _routeTarget != null ? 260 : 185,
+          bottom: _routeTarget != null ? 260 : 195,
           child: FloatingActionButton.small(
             heroTag: 'recenter',
-            onPressed: () {
+            onPressed: () async {
               setState(() => _selectedId = 'me');
-              _mapController.move(c.myPosition, 15.5);
+              if (!c.hasRealGpsFix) {
+                await c.requestGpsAndRetry();
+              }
+              _mapController.move(c.myPosition, c.hasRealGpsFix ? 16.2 : 6.0);
             },
             child: const Icon(Icons.my_location),
           ),
@@ -668,19 +779,30 @@ class _MapScreenState extends State<MapScreen> {
                                 ),
                               ),
                               Text(
-                                c.gpsPermissionGranted
-                                    ? 'GPS thật đang hoạt động • ${c.myPosition.latitude.toStringAsFixed(4)}, ${c.myPosition.longitude.toStringAsFixed(4)}'
-                                    : 'Đang dùng tọa độ mặc định (bật GPS để định vị thật)',
+                                c.gpsStatusText,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontSize: 12,
-                                  color: theme.colorScheme.onSurfaceVariant,
+                                  color: c.hasRealGpsFix
+                                      ? theme.colorScheme.onSurfaceVariant
+                                      : Colors.amber.shade700,
                                 ),
                               ),
                             ],
                           ),
                         ),
+                        if (!c.hasRealGpsFix)
+                          TextButton(
+                            onPressed: () => c.requestGpsAndRetry(),
+                            child: const Text(
+                              'Bật GPS',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                     const SizedBox(height: 10),
@@ -689,14 +811,22 @@ class _MapScreenState extends State<MapScreen> {
                         Expanded(
                           child: FilledButton(
                             onPressed: () => c.switchTab(1),
-                            child: const Text('🛣️ Vạch xanh & Video'),
+                            child: const Text(
+                              '🛣️ Vạch xanh',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: FilledButton.tonal(
                             onPressed: () => c.switchTab(4),
-                            child: const Text('👤 Hồ sơ & QR'),
+                            child: const Text(
+                              '👤 Hồ sơ & QR',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         ),
                       ],
@@ -756,6 +886,16 @@ class _MapScreenState extends State<MapScreen> {
                               ),
                             ],
                           ),
+                        ),
+                        IconButton(
+                          tooltip: 'Xóa bạn bè',
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(
+                            Icons.person_remove_outlined,
+                            color: Colors.red,
+                            size: 20,
+                          ),
+                          onPressed: () => _confirmDeleteFriend(selectedFriend),
                         ),
                       ],
                     ),

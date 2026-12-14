@@ -28,10 +28,11 @@ class _QrScanScreenState extends State<QrScanScreen> {
     super.dispose();
   }
 
-  void _handleCode(String raw) {
+  Future<void> _handleCode(String raw) async {
     if (_handling) return;
     _handling = true;
-    final added = c.pairFriendFromQr(raw);
+    final added = await c.pairFriendFromQr(raw);
+    if (!mounted) return;
     if (added != null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -41,7 +42,7 @@ class _QrScanScreenState extends State<QrScanScreen> {
       c.switchTab(0, focusFriendId: added.id);
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Mã QR không hợp lệ.')),
+        const SnackBar(content: Text('Mã QR không hợp lệ hoặc trùng mã của bạn.')),
       );
     }
     Future.delayed(const Duration(seconds: 2), () => _handling = false);

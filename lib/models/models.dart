@@ -171,6 +171,44 @@ class FriendItem {
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'accountCode': accountCode,
+        'name': name,
+        'shortLabel': shortLabel,
+        'colorValue': color.toARGB32(),
+        'lat': position.latitude,
+        'lng': position.longitude,
+        'speedKmh': speedKmh,
+        'battery': battery,
+        'moving': moving,
+        'placeName': placeName,
+        'stayText': stayText,
+        'allowHistoryView': allowHistoryView,
+        'updatedAt': updatedAt.millisecondsSinceEpoch,
+      };
+
+  factory FriendItem.fromJson(Map<String, dynamic> j) => FriendItem(
+        id: j['id'] as String,
+        accountCode: (j['accountCode'] as String?) ?? '',
+        name: j['name'] as String,
+        shortLabel: (j['shortLabel'] as String?) ?? 'B',
+        color: Color((j['colorValue'] as int?) ?? 0xFF2563EB),
+        position: LatLng(
+          (j['lat'] as num).toDouble(),
+          (j['lng'] as num).toDouble(),
+        ),
+        speedKmh: (j['speedKmh'] as num?)?.toDouble() ?? 0,
+        battery: (j['battery'] as int?) ?? 80,
+        moving: (j['moving'] as bool?) ?? false,
+        placeName: (j['placeName'] as String?) ?? '',
+        stayText: (j['stayText'] as String?) ?? '',
+        allowHistoryView: (j['allowHistoryView'] as bool?) ?? true,
+        updatedAt: DateTime.fromMillisecondsSinceEpoch(
+          (j['updatedAt'] as int?) ?? DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
 }
 
 class TrackPoint {

@@ -72,7 +72,42 @@ class _ChatScreenState extends State<ChatScreen> {
           ],
         ),
       ),
-      body: ListView.separated(
+      body: c.friends.isEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text('💬', style: TextStyle(fontSize: 42)),
+                    const SizedBox(height: 10),
+                    const Text(
+                      'Chưa có bạn bè để nhắn tin',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 15,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Quét mã QR của bạn bè để kết nối chia sẻ vị trí và chat trực tiếp.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      icon: const Icon(Icons.qr_code_scanner, size: 18),
+                      label: const Text('Quét mã QR ngay'),
+                      onPressed: () => c.switchTab(2),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : ListView.separated(
         padding: const EdgeInsets.all(12),
         itemCount: c.friends.length,
         separatorBuilder: (_, __) => const SizedBox(height: 8),

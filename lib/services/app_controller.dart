@@ -13,25 +13,32 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/models.dart';
 
 class AppController extends ChangeNotifier with WidgetsBindingObserver {
-  static const _kProfileKey = 'pingmap_profile_v2';
-  static const _kTracksKey = 'pingmap_tracks_v2';
-  static const _kStaysKey = 'pingmap_stays_v2';
-  static const _kChatsKey = 'pingmap_chats_v2';
+  static const _kProfileKey = 'pingmap_profile_v3';
+  static const _kFriendsKey = 'pingmap_friends_v3';
+  static const _kTracksKey = 'pingmap_tracks_v3';
+  static const _kStaysKey = 'pingmap_stays_v3';
+  static const _kChatsKey = 'pingmap_chats_v3';
   static const _kSupabaseUrlKey = 'pingmap_sb_url';
   static const _kSupabaseAnonKey = 'pingmap_sb_anon';
   static const String iosAppGroupId = 'group.com.pingmap.app';
   static const int maxRetentionDays = 30;
 
-  // Optional compile-time Supabase config via --dart-define
   static const _envSupabaseUrl = String.fromEnvironment('SUPABASE_URL');
   static const _envSupabaseAnon = String.fromEnvironment('SUPABASE_ANON_KEY');
 
   late SharedPreferences _prefs;
   StreamSubscription<Position>? _positionSub;
-  Timer? _demoTickTimer;
+  Timer? _cloudSyncTimer;
 
   bool initialized = false;
+  bool gpsServiceEnabled = true;
   bool gpsPermissionGranted = false;
+  bool gpsPermissionDeniedForever = false;
+  bool hasRealGpsFix = false;
+  bool _pendingAutoCenter = false;
+  String gpsStatusText = 'Đang tìm tín hiệu GPS thật...';
+  double? lastAccuracyMeters;
+
   bool appInBackground = false;
   bool supabaseConnected = false;
   String? supabaseUrl;
@@ -40,8 +47,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   UserProfile profile = const UserProfile(
     accountCode: 'PING-849201',
     qrSecret: 'SEC-9A41',
-    displayName: 'Khắc Luân',
-    avatarText: 'KL',
+    displayName: 'Tài khoản của tôi',
+    avatarText: 'PM',
     avatarColorValue: 0xFF2563EB,
     sharePolicy: SharePolicy.always,
     allowHistoryView: true,
@@ -49,7 +56,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     bgMode: BgTrackingMode.smart,
   );
 
-  LatLng myPosition = const LatLng(10.7731, 106.7030);
+  // Center of Vietnam until real GPS locks
+  LatLng myPosition = const LatLng(16.0471, 108.2068);
   double mySpeedKmh = 0;
   bool isMoving = false;
   DateTime? stayAnchorTime;
@@ -71,19 +79,25 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     return true;
   }
 
+  bool consumeAutoCenterRequest() {
+    if (_pendingAutoCenter) {
+      _pendingAutoCenter = false;
+      return true;
+    }
+    return false;
+  }
+
   Future<void> init() async {
     WidgetsBinding.instance.addObserver(this);
     _prefs = await SharedPreferences.getInstance();
 
     _loadPersistedData();
-    _seedInitialDemoFriendsIfEmpty();
     _pruneOlderThan30Days();
 
     try {
       await HomeWidget.setAppGroupId(iosAppGroupId);
     } catch (_) {}
 
-    // Initialize optional Supabase if configured
     final savedUrl = _prefs.getString(_kSupabaseUrlKey) ?? _envSupabaseUrl;
     final savedAnon = _prefs.getString(_kSupabaseAnonKey) ?? _envSupabaseAnon;
     if (savedUrl.isNotEmpty && savedAnon.isNotEmpty) {
@@ -101,7 +115,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _positionSub?.cancel();
-    _demoTickTimer?.cancel();
+    _cloudSyncTimer?.cancel();
     super.dispose();
   }
 
@@ -113,13 +127,16 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         state == AppLifecycleState.hidden;
 
     if (wasBg != appInBackground) {
-      // Respect "Chỉ khi dùng ứng dụng" or disabled background toggle
       if (appInBackground &&
           (profile.sharePolicy == SharePolicy.whileUsing ||
               !profile.bgEnabled)) {
         _positionSub?.pause();
       } else if (!appInBackground) {
-        _positionSub?.resume();
+        if (!hasRealGpsFix || !gpsPermissionGranted) {
+          startLocationTracking();
+        } else {
+          _positionSub?.resume();
+        }
       }
       syncHomeWidgetData();
       notifyListeners();
@@ -140,12 +157,21 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
             UserProfile.fromJson(jsonDecode(rawProf) as Map<String, dynamic>);
       } catch (_) {}
     } else {
-      // Generate unique account code once per install
       final rand = math.Random();
       final code = 'PING-${100000 + rand.nextInt(899999)}';
       final sec = 'SEC-${1000 + rand.nextInt(8999)}';
       profile = profile.copyWith(accountCode: code, qrSecret: sec);
       _saveProfile();
+    }
+
+    final rawFriends = _prefs.getString(_kFriendsKey);
+    if (rawFriends != null) {
+      try {
+        final list = jsonDecode(rawFriends) as List<dynamic>;
+        friends = list
+            .map((e) => FriendItem.fromJson(e as Map<String, dynamic>))
+            .toList();
+      } catch (_) {}
     }
 
     final rawTracks = _prefs.getString(_kTracksKey);
@@ -155,6 +181,9 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         myTrackHistory = list
             .map((e) => TrackPoint.fromJson(e as Map<String, dynamic>))
             .toList();
+        if (myTrackHistory.isNotEmpty) {
+          myPosition = myTrackHistory.last.latLng;
+        }
       } catch (_) {}
     }
 
@@ -176,211 +205,129 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  void _seedInitialDemoFriendsIfEmpty() {
-    final now = DateTime.now();
-    friends = [
-      FriendItem(
-        id: 'linh',
-        accountCode: 'PING-204811',
-        name: 'Linh',
-        shortLabel: 'L',
-        color: const Color(0xFFEC4899),
-        position: const LatLng(10.7782, 106.7019),
-        speedKmh: 0,
-        battery: 72,
-        moving: false,
-        placeName: 'Vincom Đồng Khởi, Q.1',
-        stayText: 'Đang dừng • 1h 14p',
-        allowHistoryView: true,
-        updatedAt: now,
-      ),
-      FriendItem(
-        id: 'minh',
-        accountCode: 'PING-551902',
-        name: 'Minh',
-        shortLabel: 'M',
-        color: const Color(0xFF10B981),
-        position: const LatLng(10.7855, 106.7124),
-        speedKmh: 41,
-        battery: 88,
-        moving: true,
-        placeName: 'Cầu Thủ Thiêm',
-        stayText: 'Đang chạy xe máy',
-        allowHistoryView: true,
-        updatedAt: now,
-      ),
-      FriendItem(
-        id: 'an',
-        accountCode: 'PING-773120',
-        name: 'An',
-        shortLabel: 'A',
-        color: const Color(0xFFF59E0B),
-        position: const LatLng(10.7827, 106.6959),
-        speedKmh: 0,
-        battery: 54,
-        moving: false,
-        placeName: 'Hồ Con Rùa, Q.3',
-        stayText: 'Đang dừng • 42p',
-        allowHistoryView: false,
-        updatedAt: now,
-      ),
-    ];
-
-    if (myTrackHistory.isEmpty) {
-      myTrackHistory = [
-        TrackPoint(
-          lat: 10.7834,
-          lng: 106.6865,
-          speedKmh: 0,
-          timestamp: now.subtract(const Duration(hours: 6)),
-        ),
-        TrackPoint(
-          lat: 10.7848,
-          lng: 106.6918,
-          speedKmh: 31,
-          timestamp: now.subtract(const Duration(hours: 5, minutes: 50)),
-        ),
-        TrackPoint(
-          lat: 10.7827,
-          lng: 106.6959,
-          speedKmh: 38,
-          timestamp: now.subtract(const Duration(hours: 5, minutes: 44)),
-        ),
-        TrackPoint(
-          lat: 10.7782,
-          lng: 106.7019,
-          speedKmh: 26,
-          timestamp: now.subtract(const Duration(hours: 5, minutes: 38)),
-        ),
-        TrackPoint(
-          lat: 10.7717,
-          lng: 106.7044,
-          speedKmh: 18,
-          timestamp: now.subtract(const Duration(hours: 5, minutes: 32)),
-        ),
-        TrackPoint(
-          lat: 10.7745,
-          lng: 106.7034,
-          speedKmh: 5,
-          timestamp: now.subtract(const Duration(hours: 1, minutes: 15)),
-        ),
-        TrackPoint(
-          lat: 10.7731,
-          lng: 106.7030,
-          speedKmh: 0,
-          timestamp: now.subtract(const Duration(minutes: 5)),
-        ),
-      ];
-      _saveTracks();
+  // =========================================================================
+  // REAL GPS ENGINE (WITH SAFE ANDROID 14+ & iOS FALLBACK)
+  // =========================================================================
+  Future<void> requestGpsAndRetry() async {
+    if (!gpsServiceEnabled) {
+      await Geolocator.openLocationSettings();
+      return;
     }
-
-    if (myStayHistory.isEmpty) {
-      myStayHistory = [
-        StayRecord(
-          id: 's1',
-          placeName: 'Nhà riêng (Q.3)',
-          address: 'Cách Mạng Tháng 8, Q.3',
-          emoji: '🏠',
-          position: const LatLng(10.7834, 106.6865),
-          arrivedAt: now.subtract(const Duration(hours: 12)),
-          departedAt: now.subtract(const Duration(hours: 6)),
-        ),
-        StayRecord(
-          id: 's2',
-          placeName: 'Văn phòng Bitexco',
-          address: '2 Hải Triều, Q.1',
-          emoji: '🏢',
-          position: const LatLng(10.7717, 106.7044),
-          arrivedAt: now.subtract(const Duration(hours: 5, minutes: 32)),
-          departedAt: now.subtract(const Duration(hours: 1, minutes: 20)),
-        ),
-        StayRecord(
-          id: 's3',
-          placeName: 'Highlands Nguyễn Huệ',
-          address: '39 Nguyễn Huệ, Q.1',
-          emoji: '☕',
-          position: const LatLng(10.7745, 106.7034),
-          arrivedAt: now.subtract(const Duration(hours: 1, minutes: 15)),
-          departedAt: now.subtract(const Duration(minutes: 10)),
-        ),
-      ];
-      _saveStays();
+    if (gpsPermissionDeniedForever) {
+      await Geolocator.openAppSettings();
+      return;
     }
-
-    if (messages.isEmpty) {
-      messages = [
-        ChatMessageItem(
-          id: 'm1',
-          friendId: 'linh',
-          fromMe: false,
-          text: 'Chào bro! App PingMap mới sạch quảng cáo chạy mượt quá 👍',
-          sentAt: now.subtract(const Duration(minutes: 14)),
-        ),
-        ChatMessageItem(
-          id: 'm2',
-          friendId: 'linh',
-          fromMe: false,
-          text: 'Mình đang ở Vincom Đồng Khởi, nhấn Tìm đường mở Apple/Google Maps qua đây nhé!',
-          sentAt: now.subtract(const Duration(minutes: 6)),
-          pinName: 'Vincom Đồng Khởi',
-          pinLocation: const LatLng(10.7782, 106.7019),
-        ),
-      ];
-      _saveChats();
-    }
+    await startLocationTracking();
   }
 
-  // =========================================================================
-  // REAL GPS + BACKGROUND LOCATION ENGINE (ANDROID FOREGROUND & iOS ALWAYS)
-  // =========================================================================
   Future<void> startLocationTracking() async {
     await _positionSub?.cancel();
+    gpsStatusText = 'Đang kiểm tra quyền GPS...';
+    notifyListeners();
 
     try {
-      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) return;
+      gpsServiceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!gpsServiceEnabled) {
+        gpsPermissionGranted = false;
+        gpsStatusText = 'Điện thoại đang tắt Vị trí (GPS) — nhấn để bật';
+        notifyListeners();
+        return;
+      }
 
       LocationPermission perm = await Geolocator.checkPermission();
       if (perm == LocationPermission.denied) {
         perm = await Geolocator.requestPermission();
       }
-      if (perm == LocationPermission.denied ||
-          perm == LocationPermission.deniedForever) {
+      if (perm == LocationPermission.denied) {
         gpsPermissionGranted = false;
+        gpsPermissionDeniedForever = false;
+        gpsStatusText = 'Chưa cấp quyền Vị trí — nhấn để cấp quyền';
         notifyListeners();
         return;
       }
-      gpsPermissionGranted = true;
+      if (perm == LocationPermission.deniedForever) {
+        gpsPermissionGranted = false;
+        gpsPermissionDeniedForever = true;
+        gpsStatusText = 'Quyền Vị trí bị từ chối — nhấn để mở Cài đặt';
+        notifyListeners();
+        return;
+      }
 
+      gpsPermissionGranted = true;
+      gpsPermissionDeniedForever = false;
+      gpsStatusText = 'Đang định vị tọa độ thật của bạn...';
+      notifyListeners();
+
+      // 1. Instant cached fix if OS has one
+      try {
+        final lastKnown = await Geolocator.getLastKnownPosition();
+        if (lastKnown != null) {
+          _onNewGpsPosition(lastKnown, autoCenterIfFirst: true);
+        }
+      } catch (_) {}
+
+      // 2. Fresh high-accuracy GPS fix
+      try {
+        final current = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.high,
+            timeLimit: Duration(seconds: 15),
+          ),
+        );
+        _onNewGpsPosition(current, autoCenterIfFirst: true);
+      } catch (_) {}
+
+      // 3. Continuous stream (with foreground service fallback for Android 14+)
       final allowBg =
           profile.bgEnabled && profile.sharePolicy == SharePolicy.always;
       final distanceFilter = switch (profile.bgMode) {
         BgTrackingMode.high => 5,
-        BgTrackingMode.smart => 15,
+        BgTrackingMode.smart => 12,
         BgTrackingMode.ghost => 120,
       };
 
-      late LocationSettings settings;
+      void listenWith(LocationSettings s, {bool allowFallback = false}) {
+        _positionSub?.cancel();
+        _positionSub = Geolocator.getPositionStream(locationSettings: s).listen(
+          (pos) => _onNewGpsPosition(pos, autoCenterIfFirst: true),
+          onError: (_) {
+            if (allowFallback) {
+              // Fallback to standard stream if Android 14+ rejects ForegroundService
+              listenWith(
+                LocationSettings(
+                  accuracy: LocationAccuracy.high,
+                  distanceFilter: distanceFilter,
+                ),
+                allowFallback: false,
+              );
+            }
+          },
+        );
+      }
+
       if (defaultTargetPlatform == TargetPlatform.android) {
-        settings = AndroidSettings(
+        final androidSettings = AndroidSettings(
           accuracy: profile.bgMode == BgTrackingMode.high
               ? LocationAccuracy.bestForNavigation
               : LocationAccuracy.high,
           distanceFilter: distanceFilter,
           intervalDuration: Duration(
-              seconds: profile.bgMode == BgTrackingMode.high ? 3 : 8),
-          foregroundNotificationConfig: allowBg
-              ? const ForegroundNotificationConfig(
-                  notificationTitle: 'PingMap đang định vị chạy ngầm',
-                  notificationText:
-                      'Đang cập nhật vị trí & tốc độ an toàn cho bạn bè.',
-                  notificationChannelName: 'PingMap Location Service',
-                  enableWakeLock: true,
-                )
-              : null,
+            seconds: profile.bgMode == BgTrackingMode.high ? 3 : 8,
+          ),
+          foregroundNotificationConfig:
+              (allowBg && perm == LocationPermission.always)
+                  ? const ForegroundNotificationConfig(
+                      notificationTitle: 'PingMap đang định vị chạy ngầm',
+                      notificationText:
+                          'Đang chia sẻ vị trí & ghi lịch sử hành trình.',
+                      notificationChannelName: 'PingMap Location Service',
+                      enableWakeLock: true,
+                    )
+                  : null,
         );
+        listenWith(androidSettings, allowFallback: true);
       } else if (defaultTargetPlatform == TargetPlatform.iOS) {
-        settings = AppleSettings(
+        final iosSettings = AppleSettings(
           accuracy: profile.bgMode == BgTrackingMode.high
               ? LocationAccuracy.bestForNavigation
               : LocationAccuracy.high,
@@ -391,31 +338,25 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
           showBackgroundLocationIndicator: allowBg,
           allowBackgroundLocationUpdates: allowBg,
         );
+        listenWith(iosSettings, allowFallback: true);
       } else {
-        settings = LocationSettings(
-          accuracy: LocationAccuracy.high,
-          distanceFilter: distanceFilter,
+        listenWith(
+          LocationSettings(
+            accuracy: LocationAccuracy.high,
+            distanceFilter: distanceFilter,
+          ),
         );
       }
-
-      // Grab immediate current fix
-      try {
-        final first = await Geolocator.getCurrentPosition();
-        _onNewGpsPosition(first);
-      } catch (_) {}
-
-      _positionSub = Geolocator.getPositionStream(locationSettings: settings)
-          .listen(_onNewGpsPosition, onError: (_) {});
     } catch (_) {
-      // Simulator or missing permission fallback cleanly ignored
+      gpsStatusText = 'Không thể khởi động GPS — nhấn để thử lại';
     }
     notifyListeners();
   }
 
-  void _onNewGpsPosition(Position pos) {
+  void _onNewGpsPosition(Position pos, {bool autoCenterIfFirst = false}) {
     if (!isCurrentlySharingLive) return;
 
-    // Ghost mode adds ~400m jitter for privacy
+    final wasFirst = !hasRealGpsFix;
     double lat = pos.latitude;
     double lng = pos.longitude;
     if (profile.bgMode == BgTrackingMode.ghost) {
@@ -428,14 +369,21 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     mySpeedKmh = rawKmh < 1.5 ? 0 : rawKmh;
     isMoving = mySpeedKmh >= 3.0;
     myPosition = nextLatLng;
+    lastAccuracyMeters = pos.accuracy;
+    hasRealGpsFix = true;
+    gpsStatusText =
+        'GPS thật (±${pos.accuracy.round()}m) • ${lat.toStringAsFixed(4)}, ${lng.toStringAsFixed(4)}';
+
+    if (wasFirst && autoCenterIfFirst) {
+      _pendingAutoCenter = true;
+    }
 
     final now = DateTime.now();
-    // Append track point if moved >= 15m or > 60s elapsed
     bool shouldRecord = myTrackHistory.isEmpty;
     if (!shouldRecord) {
       final last = myTrackHistory.last;
-      final movedM = const Distance()
-          .as(LengthUnit.Meter, last.latLng, nextLatLng);
+      final movedM =
+          const Distance().as(LengthUnit.Meter, last.latLng, nextLatLng);
       final elapsed = now.difference(last.timestamp).inSeconds;
       if (movedM >= 15 || elapsed >= 60) shouldRecord = true;
     }
@@ -457,8 +405,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       stayAnchorPoint = nextLatLng;
       stayAnchorTime = now;
     } else {
-      final driftM = const Distance()
-          .as(LengthUnit.Meter, stayAnchorPoint!, nextLatLng);
+      final driftM =
+          const Distance().as(LengthUnit.Meter, stayAnchorPoint!, nextLatLng);
       if (driftM > 45) {
         final dwell = now.difference(stayAnchorTime!);
         if (dwell.inMinutes >= 3) {
@@ -495,7 +443,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   // =========================================================================
-  // PROFILE, QR PAIRING, CHAT & WIDGET SYNC
+  // PROFILE, QR PAIRING, REMOVE FRIEND & CHAT
   // =========================================================================
   Future<void> updateProfile(UserProfile updated,
       {bool restartGps = false}) async {
@@ -523,7 +471,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     updateProfile(profile.copyWith(qrSecret: sec));
   }
 
-  FriendItem? pairFriendFromQr(String rawQr) {
+  Future<FriendItem?> pairFriendFromQr(String rawQr) async {
     String code = rawQr.trim();
     String name = 'Bạn mới';
     if (rawQr.startsWith('pingmap://')) {
@@ -533,39 +481,88 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         name = uri.queryParameters['name'] ?? name;
       }
     }
-    if (code.isEmpty) return null;
+    if (code.isEmpty || code == profile.accountCode) return null;
+
     final existingMatches = friends.where((f) => f.accountCode == code);
     if (existingMatches.isNotEmpty) return existingMatches.first;
 
+    // If Supabase is connected, pair real user profile in cloud
+    if (supabaseConnected) {
+      try {
+        final client = Supabase.instance.client;
+        final myUid = client.auth.currentUser?.id;
+        final res = await client
+            .from('profiles')
+            .select()
+            .eq('account_code', code)
+            .maybeSingle();
+        if (res != null && myUid != null) {
+          final friendUid = res['id'] as String;
+          await client.from('friendships').upsert([
+            {'user_id': myUid, 'friend_id': friendUid},
+            {'user_id': friendUid, 'friend_id': myUid},
+          ]);
+          final f = _friendFromSupabaseRow(res);
+          friends = [...friends, f];
+          await _saveFriends();
+          await syncHomeWidgetData();
+          notifyListeners();
+          return f;
+        }
+      } catch (_) {}
+    }
+
+    // Local fallback pairing when Supabase hasn't been configured yet
     final palette = [
       const Color(0xFF8B5CF6),
       const Color(0xFF06B6D4),
-      const Color(0xFFEF4444),
-      const Color(0xFF14B8A6),
+      const Color(0xFF10B981),
+      const Color(0xFFEC4899),
     ];
-    final rand = math.Random();
     final newFriend = FriendItem(
       id: 'fr_${DateTime.now().millisecondsSinceEpoch}',
       accountCode: code,
       name: name == 'Bạn mới' ? 'Bạn ($code)' : name,
       shortLabel: name.isNotEmpty ? name[0].toUpperCase() : 'B',
       color: palette[friends.length % palette.length],
-      position: LatLng(
-        myPosition.latitude + (rand.nextDouble() - 0.5) * 0.014,
-        myPosition.longitude + (rand.nextDouble() - 0.5) * 0.014,
-      ),
+      position: myPosition,
       speedKmh: 0,
-      battery: 81,
+      battery: 100,
       moving: false,
-      placeName: 'Vừa kết nối qua QR',
-      stayText: 'Đang chia sẻ 2 chiều',
+      placeName: 'Chờ kết nối Supabase để nhận GPS trực tiếp',
+      stayText: 'Đã kết nối mã $code',
       allowHistoryView: true,
       updatedAt: DateTime.now(),
     );
     friends = [...friends, newFriend];
-    syncHomeWidgetData();
+    await _saveFriends();
+    await syncHomeWidgetData();
     notifyListeners();
     return newFriend;
+  }
+
+  Future<void> removeFriend(String friendId) async {
+    friends = friends.where((f) => f.id != friendId).toList();
+    messages = messages.where((m) => m.friendId != friendId).toList();
+    if (focusFriendIdOnMap == friendId) {
+      focusFriendIdOnMap = null;
+    }
+    await _saveFriends();
+    await _saveChats();
+
+    if (supabaseConnected) {
+      try {
+        final client = Supabase.instance.client;
+        final uid = client.auth.currentUser?.id;
+        if (uid != null) {
+          await client.from('friendships').delete().or(
+              'and(user_id.eq.$uid,friend_id.eq.$friendId),and(user_id.eq.$friendId,friend_id.eq.$uid)');
+        }
+      } catch (_) {}
+    }
+
+    await syncHomeWidgetData();
+    notifyListeners();
   }
 
   void sendChatMessage({
@@ -586,6 +583,23 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     messages = [...messages, msg];
     _saveChats();
     notifyListeners();
+
+    if (supabaseConnected) {
+      try {
+        final client = Supabase.instance.client;
+        final uid = client.auth.currentUser?.id;
+        if (uid != null) {
+          client.from('chat_messages').insert({
+            'sender_id': uid,
+            'receiver_id': friendId,
+            'body': text,
+            'pin_name': pinName,
+            'pin_lat': pinLocation?.latitude,
+            'pin_lng': pinLocation?.longitude,
+          });
+        }
+      } catch (_) {}
+    }
   }
 
   List<ChatMessageItem> messagesForFriend(String friendId) =>
@@ -620,7 +634,6 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         .toList();
   }
 
-  // Sync friend radar summary to iOS WidgetKit / Android AppWidget via home_widget
   Future<void> syncHomeWidgetData() async {
     try {
       final friendPayload = friends.take(4).map((f) {
@@ -656,7 +669,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   // =========================================================================
-  // OPTIONAL SUPABASE REALTIME SYNC
+  // SUPABASE REALTIME MULTI-DEVICE SYNC
   // =========================================================================
   Future<bool> connectSupabase(String url, String anonKey,
       {bool save = true}) async {
@@ -676,6 +689,13 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         await _prefs.setString(_kSupabaseAnonKey, supabaseAnonKey!);
       }
       await _pushProfileToSupabase();
+      await pullFriendsAndChatsFromSupabase();
+
+      _cloudSyncTimer?.cancel();
+      _cloudSyncTimer = Timer.periodic(
+        const Duration(seconds: 6),
+        (_) => pullFriendsAndChatsFromSupabase(),
+      );
       notifyListeners();
       return true;
     } catch (_) {
@@ -683,6 +703,91 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
       return false;
     }
+  }
+
+  FriendItem _friendFromSupabaseRow(Map<String, dynamic> row) {
+    final hex = (row['avatar_color'] as String?) ?? '#2563eb';
+    final colInt =
+        int.tryParse('FF${hex.replaceFirst('#', '')}', radix: 16) ?? 0xFF2563EB;
+    final lat = (row['last_lat'] as num?)?.toDouble() ?? myPosition.latitude;
+    final lng = (row['last_lng'] as num?)?.toDouble() ?? myPosition.longitude;
+    final spd = (row['last_speed_kmh'] as num?)?.toDouble() ?? 0;
+    final mov = (row['is_moving'] as bool?) ?? (spd >= 3);
+    return FriendItem(
+      id: row['id'] as String,
+      accountCode: (row['account_code'] as String?) ?? '',
+      name: (row['display_name'] as String?) ?? 'Bạn bè',
+      shortLabel: (row['avatar_text'] as String?) ?? 'B',
+      color: Color(colInt),
+      position: LatLng(lat, lng),
+      speedKmh: spd,
+      battery: (row['last_battery'] as int?) ?? 100,
+      moving: mov,
+      placeName: (row['last_place_name'] as String?) ??
+          '${lat.toStringAsFixed(4)}, ${lng.toStringAsFixed(4)}',
+      stayText: mov ? '${spd.round()} km/h' : 'Đang dừng',
+      allowHistoryView: (row['allow_history_view'] as bool?) ?? true,
+      updatedAt: DateTime.tryParse((row['updated_at'] as String?) ?? '') ??
+          DateTime.now(),
+    );
+  }
+
+  Future<void> pullFriendsAndChatsFromSupabase() async {
+    if (!supabaseConnected) return;
+    try {
+      final client = Supabase.instance.client;
+      final uid = client.auth.currentUser?.id;
+      if (uid == null) return;
+
+      final fRows = await client
+          .from('friendships')
+          .select('friend_id')
+          .eq('user_id', uid);
+      final ids = (fRows as List<dynamic>)
+          .map((e) => (e as Map<String, dynamic>)['friend_id'] as String)
+          .toList();
+
+      if (ids.isNotEmpty) {
+        final pRows =
+            await client.from('profiles').select().inFilter('id', ids);
+        friends = (pRows as List<dynamic>)
+            .map((e) => _friendFromSupabaseRow(e as Map<String, dynamic>))
+            .toList();
+        await _saveFriends();
+      }
+
+      // Sync recent chat messages involving me
+      final cRows = await client
+          .from('chat_messages')
+          .select()
+          .or('sender_id.eq.$uid,receiver_id.eq.$uid')
+          .order('created_at', ascending: true)
+          .limit(100);
+      final parsedMsgs = (cRows as List<dynamic>).map((raw) {
+        final r = raw as Map<String, dynamic>;
+        final fromMe = r['sender_id'] == uid;
+        final otherId = (fromMe ? r['receiver_id'] : r['sender_id']) as String;
+        return ChatMessageItem(
+          id: r['id'] as String,
+          friendId: otherId,
+          fromMe: fromMe,
+          text: (r['body'] as String?) ?? '',
+          sentAt: DateTime.tryParse((r['created_at'] as String?) ?? '') ??
+              DateTime.now(),
+          pinName: r['pin_name'] as String?,
+          pinLocation: (r['pin_lat'] != null && r['pin_lng'] != null)
+              ? LatLng((r['pin_lat'] as num).toDouble(),
+                  (r['pin_lng'] as num).toDouble())
+              : null,
+        );
+      }).toList();
+      if (parsedMsgs.isNotEmpty) {
+        messages = parsedMsgs;
+        await _saveChats();
+      }
+      await syncHomeWidgetData();
+      notifyListeners();
+    } catch (_) {}
   }
 
   Future<void> _pushProfileToSupabase() async {
@@ -704,8 +809,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         'allow_history_view': profile.allowHistoryView,
         'bg_enabled': profile.bgEnabled,
         'bg_mode': profile.bgMode.name,
-        'last_lat': myPosition.latitude,
-        'last_lng': myPosition.longitude,
+        if (hasRealGpsFix) 'last_lat': myPosition.latitude,
+        if (hasRealGpsFix) 'last_lng': myPosition.longitude,
         'last_speed_kmh': mySpeedKmh,
         'is_moving': isMoving,
         'updated_at': DateTime.now().toIso8601String(),
@@ -714,7 +819,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _pushLocationToSupabase() async {
-    if (!supabaseConnected) return;
+    if (!supabaseConnected || !hasRealGpsFix) return;
     try {
       final client = Supabase.instance.client;
       final uid = client.auth.currentUser?.id;
@@ -731,6 +836,10 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _saveProfile() =>
       _prefs.setString(_kProfileKey, jsonEncode(profile.toJson()));
+  Future<void> _saveFriends() => _prefs.setString(
+        _kFriendsKey,
+        jsonEncode(friends.map((e) => e.toJson()).toList()),
+      );
   Future<void> _saveTracks() => _prefs.setString(
         _kTracksKey,
         jsonEncode(myTrackHistory.map((e) => e.toJson()).toList()),
