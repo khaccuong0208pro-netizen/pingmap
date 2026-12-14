@@ -8,6 +8,7 @@ import '../models/models.dart';
 import '../services/app_controller.dart';
 import '../services/external_maps_service.dart';
 import '../services/routing_service.dart';
+import '../widgets/ping_map_tiles.dart';
 
 class MapScreen extends StatefulWidget {
   final AppController controller;
@@ -579,9 +580,9 @@ class _MapScreenState extends State<MapScreen> {
             maxZoom: 18.5,
           ),
           children: [
-            TileLayer(
-              urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-              userAgentPackageName: 'com.pingmap.app',
+            ...PingMapTiles.buildLayers(
+              style: c.mapStyle,
+              mapboxToken: c.mapboxToken,
             ),
             PolylineLayer(polylines: polylines),
             MarkerLayer(markers: markers),
@@ -658,6 +659,22 @@ class _MapScreenState extends State<MapScreen> {
                         style: const TextStyle(fontSize: 12),
                       ),
                       onPressed: _openFriendsListSheet,
+                    ),
+                    const SizedBox(height: 6),
+                    FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 8),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      icon: const Icon(Icons.layers_outlined, size: 16),
+                      label: Text(
+                        PingMapTiles.shortLabelOf(c.mapStyle),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      onPressed: _openMapLayerPicker,
                     ),
                     const SizedBox(height: 6),
                     FilledButton.tonalIcon(
@@ -1099,6 +1116,74 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  void _openMapLayerPicker() {
+    showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Chọn kiểu bản đồ hiển thị',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Chuyển nhanh giữa Đường phố mới (Esri), Vệ tinh siêu nét + tên đường, Hiện đại và Ban đêm.',
+                style: TextStyle(fontSize: 12),
+              ),
+              const SizedBox(height: 10),
+              ...PingMapStyle.values.map((style) {
+                final needsToken =
+                    style == PingMapStyle.mapboxStreets && c.mapboxToken.isEmpty;
+                final sel = c.mapStyle == style;
+                return ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    PingMapTiles.labelOf(style),
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                    ),
+                  ),
+                  subtitle: needsToken
+                      ? const Text(
+                          'Cần dán Mapbox Token trong tab Hồ sơ',
+                          style: TextStyle(fontSize: 12),
+                        )
+                      : null,
+                  trailing: sel
+                      ? const Icon(Icons.check_circle, color: Colors.blue)
+                      : null,
+                  onTap: () {
+                    if (needsToken) {
+                      Navigator.pop(ctx);
+                      c.switchTab(4);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                              'Dán Mapbox Token trong tab Hồ sơ để dùng Mapbox HD.'),
+                        ),
+                      );
+                      return;
+                    }
+                    c.setMapStyle(style);
+                    Navigator.pop(ctx);
+                  },
+                );
+              }),
+            ],
+          ),
+        ),
       ),
     );
   }

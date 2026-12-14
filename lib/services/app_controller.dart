@@ -11,8 +11,22 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/models.dart';
+import '../widgets/ping_map_tiles.dart';
+
+class PairQrResult {
+  final FriendItem? friend;
+  final String? errorMessage;
+  final bool syncedTwoWay;
+
+  const PairQrResult({
+    this.friend,
+    this.errorMessage,
+    this.syncedTwoWay = false,
+  });
+}
 
 class AppController extends ChangeNotifier with WidgetsBindingObserver {
+  static const _kDeviceUserIdKey = 'pingmap_device_uuid_v1';
   static const _kProfileKey = 'pingmap_profile_v3';
   static const _kFriendsKey = 'pingmap_friends_v3';
   static const _kTracksKey = 'pingmap_tracks_v3';
@@ -20,6 +34,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   static const _kChatsKey = 'pingmap_chats_v3';
   static const _kSupabaseUrlKey = 'pingmap_sb_url';
   static const _kSupabaseAnonKey = 'pingmap_sb_anon';
+  static const _kMapStyleKey = 'pingmap_map_style';
+  static const _kMapboxTokenKey = 'pingmap_mapbox_token';
   static const String iosAppGroupId = 'group.com.pingmap.app';
   static const int maxRetentionDays = 30;
 
@@ -29,8 +45,12 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   late SharedPreferences _prefs;
   StreamSubscription<Position>? _positionSub;
   Timer? _cloudSyncTimer;
+  SupabaseClient? _sbClient;
+  RealtimeChannel? _realtimeChannel;
 
   bool initialized = false;
+  late String deviceUserId;
+
   bool gpsServiceEnabled = true;
   bool gpsPermissionGranted = false;
   bool gpsPermissionDeniedForever = false;
@@ -43,6 +63,11 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool supabaseConnected = false;
   String? supabaseUrl;
   String? supabaseAnonKey;
+  String? supabaseLastError;
+  DateTime? lastCloudSyncAt;
+
+  PingMapStyle mapStyle = PingMapStyle.esriStreet;
+  String mapboxToken = '';
 
   UserProfile profile = const UserProfile(
     accountCode: 'PING-849201',
@@ -87,6 +112,15 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     return false;
   }
 
+  static String _generateUuidV4() {
+    final rand = math.Random.secure();
+    final bytes = List<int>.generate(16, (_) => rand.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final h = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20, 32)}';
+  }
+
   Future<void> init() async {
     WidgetsBinding.instance.addObserver(this);
     _prefs = await SharedPreferences.getInstance();
@@ -102,6 +136,9 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     final savedAnon = _prefs.getString(_kSupabaseAnonKey) ?? _envSupabaseAnon;
     if (savedUrl.isNotEmpty && savedAnon.isNotEmpty) {
       await connectSupabase(savedUrl, savedAnon, save: false);
+    } else {
+      supabaseLastError =
+          'Chưa nhập Supabase URL & Anon Key trong tab Hồ sơ (biểu tượng đám mây ☁️).';
     }
 
     initialized = true;
@@ -116,6 +153,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _positionSub?.cancel();
     _cloudSyncTimer?.cancel();
+    _realtimeChannel?.unsubscribe();
+    _sbClient?.dispose();
     super.dispose();
   }
 
@@ -137,6 +176,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         } else {
           _positionSub?.resume();
         }
+        pullFriendsAndChatsFromSupabase();
       }
       syncHomeWidgetData();
       notifyListeners();
@@ -150,6 +190,14 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _loadPersistedData() {
+    final savedUuid = _prefs.getString(_kDeviceUserIdKey);
+    if (savedUuid != null && savedUuid.length == 36) {
+      deviceUserId = savedUuid;
+    } else {
+      deviceUserId = _generateUuidV4();
+      _prefs.setString(_kDeviceUserIdKey, deviceUserId);
+    }
+
     final rawProf = _prefs.getString(_kProfileKey);
     if (rawProf != null) {
       try {
@@ -157,7 +205,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
             UserProfile.fromJson(jsonDecode(rawProf) as Map<String, dynamic>);
       } catch (_) {}
     } else {
-      final rand = math.Random();
+      final rand = math.Random.secure();
       final code = 'PING-${100000 + rand.nextInt(899999)}';
       final sec = 'SEC-${1000 + rand.nextInt(8999)}';
       profile = profile.copyWith(accountCode: code, qrSecret: sec);
@@ -203,10 +251,34 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         messages = ChatMessageItem.decodeList(rawChats);
       } catch (_) {}
     }
+
+    mapboxToken = _prefs.getString(_kMapboxTokenKey) ?? '';
+    final savedStyle = _prefs.getString(_kMapStyleKey);
+    if (savedStyle != null) {
+      for (final s in PingMapStyle.values) {
+        if (s.name == savedStyle) mapStyle = s;
+      }
+    }
+  }
+
+  Future<void> setMapStyle(PingMapStyle style) async {
+    mapStyle = style;
+    await _prefs.setString(_kMapStyleKey, style.name);
+    notifyListeners();
+  }
+
+  Future<void> setMapboxToken(String token) async {
+    mapboxToken = token.trim();
+    await _prefs.setString(_kMapboxTokenKey, mapboxToken);
+    if (mapboxToken.isNotEmpty) {
+      mapStyle = PingMapStyle.mapboxStreets;
+      await _prefs.setString(_kMapStyleKey, mapStyle.name);
+    }
+    notifyListeners();
   }
 
   // =========================================================================
-  // REAL GPS ENGINE (WITH SAFE ANDROID 14+ & iOS FALLBACK)
+  // REAL GPS ENGINE (ANDROID 14+ & iOS SAFE FALLBACK)
   // =========================================================================
   Future<void> requestGpsAndRetry() async {
     if (!gpsServiceEnabled) {
@@ -258,7 +330,6 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       gpsStatusText = 'Đang định vị tọa độ thật của bạn...';
       notifyListeners();
 
-      // 1. Instant cached fix if OS has one
       try {
         final lastKnown = await Geolocator.getLastKnownPosition();
         if (lastKnown != null) {
@@ -266,7 +337,6 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         }
       } catch (_) {}
 
-      // 2. Fresh high-accuracy GPS fix
       try {
         final current = await Geolocator.getCurrentPosition(
           locationSettings: const LocationSettings(
@@ -277,7 +347,6 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         _onNewGpsPosition(current, autoCenterIfFirst: true);
       } catch (_) {}
 
-      // 3. Continuous stream (with foreground service fallback for Android 14+)
       final allowBg =
           profile.bgEnabled && profile.sharePolicy == SharePolicy.always;
       final distanceFilter = switch (profile.bgMode) {
@@ -292,7 +361,6 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
           (pos) => _onNewGpsPosition(pos, autoCenterIfFirst: true),
           onError: (_) {
             if (allowFallback) {
-              // Fallback to standard stream if Android 14+ rejects ForegroundService
               listenWith(
                 LocationSettings(
                   accuracy: LocationAccuracy.high,
@@ -400,7 +468,6 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       _saveTracks();
     }
 
-    // Stay-point detection (within 45m for >= 3 minutes)
     if (stayAnchorPoint == null) {
       stayAnchorPoint = nextLatLng;
       stayAnchorTime = now;
@@ -443,7 +510,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   // =========================================================================
-  // PROFILE, QR PAIRING, REMOVE FRIEND & CHAT
+  // PROFILE, 2-WAY QR PAIRING, REMOVE FRIEND & CHAT
   // =========================================================================
   Future<void> updateProfile(UserProfile updated,
       {bool restartGps = false}) async {
@@ -466,79 +533,110 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void resetQrSecret() {
-    final rand = math.Random();
+    final rand = math.Random.secure();
     final sec = 'SEC-${1000 + rand.nextInt(8999)}';
     updateProfile(profile.copyWith(qrSecret: sec));
   }
 
-  Future<FriendItem?> pairFriendFromQr(String rawQr) async {
+  /// Two-way QR pairing: when B scans A's QR, BOTH B gets A AND A automatically gets B!
+  Future<PairQrResult> pairFriendFromQr(String rawQr) async {
     String code = rawQr.trim();
-    String name = 'Bạn mới';
+    String secret = '';
     if (rawQr.startsWith('pingmap://')) {
       final uri = Uri.tryParse(rawQr);
       if (uri != null) {
-        code = uri.queryParameters['code'] ?? code;
-        name = uri.queryParameters['name'] ?? name;
+        code = (uri.queryParameters['code'] ?? '').trim();
+        secret = (uri.queryParameters['sec'] ?? '').trim();
       }
     }
-    if (code.isEmpty || code == profile.accountCode) return null;
-
-    final existingMatches = friends.where((f) => f.accountCode == code);
-    if (existingMatches.isNotEmpty) return existingMatches.first;
-
-    // If Supabase is connected, pair real user profile in cloud
-    if (supabaseConnected) {
-      try {
-        final client = Supabase.instance.client;
-        final myUid = client.auth.currentUser?.id;
-        final res = await client
-            .from('profiles')
-            .select()
-            .eq('account_code', code)
-            .maybeSingle();
-        if (res != null && myUid != null) {
-          final friendUid = res['id'] as String;
-          await client.from('friendships').upsert([
-            {'user_id': myUid, 'friend_id': friendUid},
-            {'user_id': friendUid, 'friend_id': myUid},
-          ]);
-          final f = _friendFromSupabaseRow(res);
-          friends = [...friends, f];
-          await _saveFriends();
-          await syncHomeWidgetData();
-          notifyListeners();
-          return f;
-        }
-      } catch (_) {}
+    if (code.isEmpty) {
+      return const PairQrResult(errorMessage: 'Mã QR không hợp lệ.');
+    }
+    if (code.toUpperCase() == profile.accountCode.toUpperCase()) {
+      return const PairQrResult(
+          errorMessage: 'Không thể tự quét mã QR của chính bạn.');
     }
 
-    // Local fallback pairing when Supabase hasn't been configured yet
-    final palette = [
-      const Color(0xFF8B5CF6),
-      const Color(0xFF06B6D4),
-      const Color(0xFF10B981),
-      const Color(0xFFEC4899),
-    ];
-    final newFriend = FriendItem(
-      id: 'fr_${DateTime.now().millisecondsSinceEpoch}',
-      accountCode: code,
-      name: name == 'Bạn mới' ? 'Bạn ($code)' : name,
-      shortLabel: name.isNotEmpty ? name[0].toUpperCase() : 'B',
-      color: palette[friends.length % palette.length],
-      position: myPosition,
-      speedKmh: 0,
-      battery: 100,
-      moving: false,
-      placeName: 'Chờ kết nối Supabase để nhận GPS trực tiếp',
-      stayText: 'Đã kết nối mã $code',
-      allowHistoryView: true,
-      updatedAt: DateTime.now(),
-    );
-    friends = [...friends, newFriend];
-    await _saveFriends();
-    await syncHomeWidgetData();
-    notifyListeners();
-    return newFriend;
+    if (!supabaseConnected || _sbClient == null) {
+      return PairQrResult(
+        errorMessage:
+            'Chưa kết nối Supabase nên 2 máy chưa thể đồng bộ bạn bè 2 chiều.\n'
+            'Chi tiết: ${supabaseLastError ?? "Mở Hồ sơ → biểu tượng ☁️ để nhập Supabase URL & Anon Key trên cả 2 máy."}',
+      );
+    }
+
+    try {
+      // Ensure scanner's own profile exists in DB first so target A gets B's full profile!
+      await _pushProfileToSupabase();
+
+      // Call atomic 2-way RPC pair_friends_by_qr -> inserts BOTH (B->A) and (A->B)
+      final dynamic rpcRes = await _sbClient!.rpc(
+        'pair_friends_by_qr',
+        params: {
+          'p_scanner_id': deviceUserId,
+          'p_target_code': code,
+          'p_target_secret': secret,
+        },
+      );
+
+      Map<String, dynamic>? targetRow;
+      if (rpcRes is List && rpcRes.isNotEmpty) {
+        targetRow = rpcRes.first as Map<String, dynamic>;
+      } else if (rpcRes is Map<String, dynamic>) {
+        targetRow = rpcRes;
+      }
+
+      if (targetRow == null) {
+        return PairQrResult(
+          errorMessage:
+              'Không tìm thấy tài khoản $code trên máy chủ. Đảm bảo máy kia đã mở PingMap và kết nối cùng Supabase.',
+        );
+      }
+
+      final friend = _friendFromSupabaseRow(targetRow);
+      // Update or add in local friends list
+      final others = friends.where((f) => f.id != friend.id).toList();
+      friends = [...others, friend];
+      await _saveFriends();
+      await syncHomeWidgetData();
+      notifyListeners();
+
+      return PairQrResult(friend: friend, syncedTwoWay: true);
+    } catch (e) {
+      // Fallback if user ran older schema.sql without RPC function: do direct 2-row upsert
+      try {
+        final targetRow = await _sbClient!
+            .from('profiles')
+            .select()
+            .ilike('account_code', code)
+            .maybeSingle();
+        if (targetRow == null) {
+          return PairQrResult(
+            errorMessage:
+                'Không tìm thấy tài khoản $code trên Supabase.\nLỗi gốc: ${_friendlySupabaseError(e)}',
+          );
+        }
+        final targetId = targetRow['id'] as String;
+        await _sbClient!.from('friendships').upsert(
+          [
+            {'user_id': deviceUserId, 'friend_id': targetId},
+            {'user_id': targetId, 'friend_id': deviceUserId},
+          ],
+          onConflict: 'user_id,friend_id',
+        );
+        final friend = _friendFromSupabaseRow(targetRow);
+        final others = friends.where((f) => f.id != friend.id).toList();
+        friends = [...others, friend];
+        await _saveFriends();
+        await syncHomeWidgetData();
+        notifyListeners();
+        return PairQrResult(friend: friend, syncedTwoWay: true);
+      } catch (e2) {
+        return PairQrResult(
+          errorMessage: 'Kết nối QR thất bại: ${_friendlySupabaseError(e2)}',
+        );
+      }
+    }
   }
 
   Future<void> removeFriend(String friendId) async {
@@ -550,14 +648,10 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     await _saveFriends();
     await _saveChats();
 
-    if (supabaseConnected) {
+    if (supabaseConnected && _sbClient != null) {
       try {
-        final client = Supabase.instance.client;
-        final uid = client.auth.currentUser?.id;
-        if (uid != null) {
-          await client.from('friendships').delete().or(
-              'and(user_id.eq.$uid,friend_id.eq.$friendId),and(user_id.eq.$friendId,friend_id.eq.$uid)');
-        }
+        await _sbClient!.from('friendships').delete().or(
+            'and(user_id.eq.$deviceUserId,friend_id.eq.$friendId),and(user_id.eq.$friendId,friend_id.eq.$deviceUserId)');
       } catch (_) {}
     }
 
@@ -584,20 +678,16 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     _saveChats();
     notifyListeners();
 
-    if (supabaseConnected) {
+    if (supabaseConnected && _sbClient != null) {
       try {
-        final client = Supabase.instance.client;
-        final uid = client.auth.currentUser?.id;
-        if (uid != null) {
-          client.from('chat_messages').insert({
-            'sender_id': uid,
-            'receiver_id': friendId,
-            'body': text,
-            'pin_name': pinName,
-            'pin_lat': pinLocation?.latitude,
-            'pin_lng': pinLocation?.longitude,
-          });
-        }
+        _sbClient!.from('chat_messages').insert({
+          'sender_id': deviceUserId,
+          'receiver_id': friendId,
+          'body': text,
+          'pin_name': pinName,
+          'pin_lat': pinLocation?.latitude,
+          'pin_lng': pinLocation?.longitude,
+        });
       } catch (_) {}
     }
   }
@@ -669,135 +759,57 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   // =========================================================================
-  // SUPABASE REALTIME MULTI-DEVICE SYNC
+  // SUPABASE REALTIME MULTI-DEVICE SYNC (WITH EXACT ERROR DIAGNOSTICS)
   // =========================================================================
-  Future<bool> connectSupabase(String url, String anonKey,
-      {bool save = true}) async {
-    try {
-      if (!supabaseConnected) {
-        await Supabase.initialize(url: url.trim(), anonKey: anonKey.trim());
-      }
-      final client = Supabase.instance.client;
-      if (client.auth.currentUser == null) {
-        await client.auth.signInAnonymously();
-      }
-      supabaseUrl = url.trim();
-      supabaseAnonKey = anonKey.trim();
-      supabaseConnected = true;
-      if (save) {
-        await _prefs.setString(_kSupabaseUrlKey, supabaseUrl!);
-        await _prefs.setString(_kSupabaseAnonKey, supabaseAnonKey!);
-      }
-      await _pushProfileToSupabase();
-      await pullFriendsAndChatsFromSupabase();
-
-      _cloudSyncTimer?.cancel();
-      _cloudSyncTimer = Timer.periodic(
-        const Duration(seconds: 6),
-        (_) => pullFriendsAndChatsFromSupabase(),
-      );
-      notifyListeners();
-      return true;
-    } catch (_) {
-      supabaseConnected = false;
-      notifyListeners();
-      return false;
+  String _friendlySupabaseError(Object e) {
+    final raw = e.toString();
+    if (raw.contains('Invalid API key') || raw.contains('401')) {
+      return 'Sai Anon Key (401). Copy đúng khóa "anon public" trong Project Settings → API.';
     }
+    if (raw.contains('Failed host lookup') || raw.contains('SocketException')) {
+      return 'Không kết nối được tên miền Supabase. Kiểm tra lại Project URL (phải có https://....supabase.co) và mạng Internet.';
+    }
+    if (raw.contains('relation "public.profiles" does not exist') ||
+        raw.contains('Could not find the table') ||
+        raw.contains('42P01')) {
+      return 'Chưa tạo bảng trên Supabase! Hãy mở SQL Editor và chạy toàn bộ file supabase/schema.sql.';
+    }
+    if (raw.contains('row-level security') || raw.contains('42501')) {
+      return 'Bị chặn quyền RLS (42501)! Hãy chạy lại file supabase/schema.sql bản mới nhất trong SQL Editor.';
+    }
+    return raw;
   }
 
-  FriendItem _friendFromSupabaseRow(Map<String, dynamic> row) {
-    final hex = (row['avatar_color'] as String?) ?? '#2563eb';
-    final colInt =
-        int.tryParse('FF${hex.replaceFirst('#', '')}', radix: 16) ?? 0xFF2563EB;
-    final lat = (row['last_lat'] as num?)?.toDouble() ?? myPosition.latitude;
-    final lng = (row['last_lng'] as num?)?.toDouble() ?? myPosition.longitude;
-    final spd = (row['last_speed_kmh'] as num?)?.toDouble() ?? 0;
-    final mov = (row['is_moving'] as bool?) ?? (spd >= 3);
-    return FriendItem(
-      id: row['id'] as String,
-      accountCode: (row['account_code'] as String?) ?? '',
-      name: (row['display_name'] as String?) ?? 'Bạn bè',
-      shortLabel: (row['avatar_text'] as String?) ?? 'B',
-      color: Color(colInt),
-      position: LatLng(lat, lng),
-      speedKmh: spd,
-      battery: (row['last_battery'] as int?) ?? 100,
-      moving: mov,
-      placeName: (row['last_place_name'] as String?) ??
-          '${lat.toStringAsFixed(4)}, ${lng.toStringAsFixed(4)}',
-      stayText: mov ? '${spd.round()} km/h' : 'Đang dừng',
-      allowHistoryView: (row['allow_history_view'] as bool?) ?? true,
-      updatedAt: DateTime.tryParse((row['updated_at'] as String?) ?? '') ??
-          DateTime.now(),
-    );
-  }
+  Future<String?> connectSupabase(String url, String anonKey,
+      {bool save = true}) async {
+    final cleanUrl = url.trim().replaceAll(RegExp(r'/$'), '');
+    final cleanKey = anonKey.trim();
 
-  Future<void> pullFriendsAndChatsFromSupabase() async {
-    if (!supabaseConnected) return;
-    try {
-      final client = Supabase.instance.client;
-      final uid = client.auth.currentUser?.id;
-      if (uid == null) return;
-
-      final fRows = await client
-          .from('friendships')
-          .select('friend_id')
-          .eq('user_id', uid);
-      final ids = (fRows as List<dynamic>)
-          .map((e) => (e as Map<String, dynamic>)['friend_id'] as String)
-          .toList();
-
-      if (ids.isNotEmpty) {
-        final pRows =
-            await client.from('profiles').select().inFilter('id', ids);
-        friends = (pRows as List<dynamic>)
-            .map((e) => _friendFromSupabaseRow(e as Map<String, dynamic>))
-            .toList();
-        await _saveFriends();
-      }
-
-      // Sync recent chat messages involving me
-      final cRows = await client
-          .from('chat_messages')
-          .select()
-          .or('sender_id.eq.$uid,receiver_id.eq.$uid')
-          .order('created_at', ascending: true)
-          .limit(100);
-      final parsedMsgs = (cRows as List<dynamic>).map((raw) {
-        final r = raw as Map<String, dynamic>;
-        final fromMe = r['sender_id'] == uid;
-        final otherId = (fromMe ? r['receiver_id'] : r['sender_id']) as String;
-        return ChatMessageItem(
-          id: r['id'] as String,
-          friendId: otherId,
-          fromMe: fromMe,
-          text: (r['body'] as String?) ?? '',
-          sentAt: DateTime.tryParse((r['created_at'] as String?) ?? '') ??
-              DateTime.now(),
-          pinName: r['pin_name'] as String?,
-          pinLocation: (r['pin_lat'] != null && r['pin_lng'] != null)
-              ? LatLng((r['pin_lat'] as num).toDouble(),
-                  (r['pin_lng'] as num).toDouble())
-              : null,
-        );
-      }).toList();
-      if (parsedMsgs.isNotEmpty) {
-        messages = parsedMsgs;
-        await _saveChats();
-      }
-      await syncHomeWidgetData();
+    if (cleanUrl.isEmpty || cleanKey.isEmpty) {
+      supabaseConnected = false;
+      supabaseLastError = 'Vui lòng nhập đủ cả Project URL và Anon Key.';
       notifyListeners();
-    } catch (_) {}
-  }
+      return supabaseLastError;
+    }
+    if (!cleanUrl.startsWith('https://')) {
+      supabaseConnected = false;
+      supabaseLastError =
+          'Project URL phải bắt đầu bằng https:// (ví dụ: https://xxxx.supabase.co)';
+      notifyListeners();
+      return supabaseLastError;
+    }
 
-  Future<void> _pushProfileToSupabase() async {
-    if (!supabaseConnected) return;
     try {
-      final client = Supabase.instance.client;
-      final uid = client.auth.currentUser?.id;
-      if (uid == null) return;
+      await _realtimeChannel?.unsubscribe();
+      _sbClient?.dispose();
+      _cloudSyncTimer?.cancel();
+
+      // Create independent SupabaseClient (never crashes on re-connect!)
+      final client = SupabaseClient(cleanUrl, cleanKey);
+
+      // Verify real DB write/read immediately against `profiles` table
       await client.from('profiles').upsert({
-        'id': uid,
+        'id': deviceUserId,
         'account_code': profile.accountCode,
         'qr_secret': profile.qrSecret,
         'display_name': profile.displayName,
@@ -815,18 +827,180 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         'is_moving': isMoving,
         'updated_at': DateTime.now().toIso8601String(),
       });
-    } catch (_) {}
+
+      _sbClient = client;
+      supabaseUrl = cleanUrl;
+      supabaseAnonKey = cleanKey;
+      supabaseConnected = true;
+      supabaseLastError = null;
+
+      if (save) {
+        await _prefs.setString(_kSupabaseUrlKey, cleanUrl);
+        await _prefs.setString(_kSupabaseAnonKey, cleanKey);
+      }
+
+      await pullFriendsAndChatsFromSupabase();
+
+      // Subscribe Realtime so when B scans A's QR, A sees B INSTANTLY!
+      try {
+        _realtimeChannel = client
+            .channel('pingmap_live_$deviceUserId')
+            .onPostgresChanges(
+              event: PostgresChangeEvent.all,
+              schema: 'public',
+              table: 'friendships',
+              callback: (_) => pullFriendsAndChatsFromSupabase(),
+            )
+            .onPostgresChanges(
+              event: PostgresChangeEvent.insert,
+              schema: 'public',
+              table: 'chat_messages',
+              callback: (_) => pullFriendsAndChatsFromSupabase(),
+            )
+            .subscribe();
+      } catch (_) {}
+
+      // Also poll every 4s as guaranteed fallback even if websocket drops
+      _cloudSyncTimer = Timer.periodic(
+        const Duration(seconds: 4),
+        (_) => pullFriendsAndChatsFromSupabase(),
+      );
+
+      notifyListeners();
+      return null;
+    } catch (e) {
+      supabaseConnected = false;
+      supabaseLastError = _friendlySupabaseError(e);
+      notifyListeners();
+      return supabaseLastError;
+    }
+  }
+
+  FriendItem _friendFromSupabaseRow(Map<String, dynamic> row) {
+    final hex = (row['avatar_color'] as String?) ?? '#2563eb';
+    final colInt =
+        int.tryParse('FF${hex.replaceFirst('#', '')}', radix: 16) ?? 0xFF2563EB;
+    final hasLat = row['last_lat'] != null && row['last_lng'] != null;
+    final lat = hasLat ? (row['last_lat'] as num).toDouble() : myPosition.latitude;
+    final lng = hasLat ? (row['last_lng'] as num).toDouble() : myPosition.longitude;
+    final spd = (row['last_speed_kmh'] as num?)?.toDouble() ?? 0;
+    final mov = (row['is_moving'] as bool?) ?? (spd >= 3);
+    return FriendItem(
+      id: row['id'] as String,
+      accountCode: (row['account_code'] as String?) ?? '',
+      name: (row['display_name'] as String?) ?? 'Bạn bè',
+      shortLabel: (row['avatar_text'] as String?) ?? 'B',
+      color: Color(colInt),
+      position: LatLng(lat, lng),
+      speedKmh: spd,
+      battery: (row['last_battery'] as int?) ?? 100,
+      moving: mov,
+      placeName: hasLat
+          ? ((row['last_place_name'] as String?) ??
+              '${lat.toStringAsFixed(4)}, ${lng.toStringAsFixed(4)}')
+          : 'Đang chờ bạn bật GPS...',
+      stayText: mov ? '${spd.round()} km/h' : 'Đang dừng',
+      allowHistoryView: (row['allow_history_view'] as bool?) ?? true,
+      updatedAt: DateTime.tryParse((row['updated_at'] as String?) ?? '') ??
+          DateTime.now(),
+    );
+  }
+
+  Future<void> pullFriendsAndChatsFromSupabase() async {
+    if (!supabaseConnected || _sbClient == null) return;
+    try {
+      final fRows = await _sbClient!
+          .from('friendships')
+          .select('friend_id')
+          .eq('user_id', deviceUserId);
+      final ids = (fRows as List<dynamic>)
+          .map((e) => (e as Map<String, dynamic>)['friend_id'] as String)
+          .toList();
+
+      if (ids.isEmpty) {
+        if (friends.isNotEmpty) {
+          friends = [];
+          await _saveFriends();
+        }
+      } else {
+        final pRows =
+            await _sbClient!.from('profiles').select().inFilter('id', ids);
+        friends = (pRows as List<dynamic>)
+            .map((e) => _friendFromSupabaseRow(e as Map<String, dynamic>))
+            .toList();
+        await _saveFriends();
+      }
+
+      final cRows = await _sbClient!
+          .from('chat_messages')
+          .select()
+          .or('sender_id.eq.$deviceUserId,receiver_id.eq.$deviceUserId')
+          .order('created_at', ascending: true)
+          .limit(120);
+      final parsedMsgs = (cRows as List<dynamic>).map((raw) {
+        final r = raw as Map<String, dynamic>;
+        final fromMe = r['sender_id'] == deviceUserId;
+        final otherId = (fromMe ? r['receiver_id'] : r['sender_id']) as String;
+        return ChatMessageItem(
+          id: r['id'] as String,
+          friendId: otherId,
+          fromMe: fromMe,
+          text: (r['body'] as String?) ?? '',
+          sentAt: DateTime.tryParse((r['created_at'] as String?) ?? '') ??
+              DateTime.now(),
+          pinName: r['pin_name'] as String?,
+          pinLocation: (r['pin_lat'] != null && r['pin_lng'] != null)
+              ? LatLng((r['pin_lat'] as num).toDouble(),
+                  (r['pin_lng'] as num).toDouble())
+              : null,
+        );
+      }).toList();
+      messages = parsedMsgs;
+      await _saveChats();
+
+      lastCloudSyncAt = DateTime.now();
+      supabaseLastError = null;
+      await syncHomeWidgetData();
+      notifyListeners();
+    } catch (e) {
+      supabaseLastError = _friendlySupabaseError(e);
+      notifyListeners();
+    }
+  }
+
+  Future<void> _pushProfileToSupabase() async {
+    if (!supabaseConnected || _sbClient == null) return;
+    try {
+      await _sbClient!.from('profiles').upsert({
+        'id': deviceUserId,
+        'account_code': profile.accountCode,
+        'qr_secret': profile.qrSecret,
+        'display_name': profile.displayName,
+        'avatar_text': profile.avatarText,
+        'avatar_color':
+            '#${profile.avatarColorValue.toRadixString(16).padLeft(8, '0').substring(2)}',
+        'share_policy':
+            profile.sharePolicy == SharePolicy.always ? 'always' : 'while_using',
+        'allow_history_view': profile.allowHistoryView,
+        'bg_enabled': profile.bgEnabled,
+        'bg_mode': profile.bgMode.name,
+        if (hasRealGpsFix) 'last_lat': myPosition.latitude,
+        if (hasRealGpsFix) 'last_lng': myPosition.longitude,
+        'last_speed_kmh': mySpeedKmh,
+        'is_moving': isMoving,
+        'updated_at': DateTime.now().toIso8601String(),
+      });
+    } catch (e) {
+      supabaseLastError = _friendlySupabaseError(e);
+    }
   }
 
   Future<void> _pushLocationToSupabase() async {
-    if (!supabaseConnected || !hasRealGpsFix) return;
+    if (!supabaseConnected || _sbClient == null || !hasRealGpsFix) return;
     try {
-      final client = Supabase.instance.client;
-      final uid = client.auth.currentUser?.id;
-      if (uid == null) return;
       await _pushProfileToSupabase();
-      await client.from('location_points').insert({
-        'user_id': uid,
+      await _sbClient!.from('location_points').insert({
+        'user_id': deviceUserId,
         'lat': myPosition.latitude,
         'lng': myPosition.longitude,
         'speed_kmh': mySpeedKmh,

@@ -22,27 +22,62 @@ class _QrScanScreenState extends State<QrScanScreen> {
   AppController get c => widget.controller;
 
   @override
+  void initState() {
+    super.initState();
+    c.addListener(_refresh);
+  }
+
+  @override
   void dispose() {
+    c.removeListener(_refresh);
     _scannerCtrl.dispose();
     _manualCtrl.dispose();
     super.dispose();
   }
 
+  void _refresh() {
+    if (mounted) setState(() {});
+  }
+
   Future<void> _handleCode(String raw) async {
     if (_handling) return;
     _handling = true;
-    final added = await c.pairFriendFromQr(raw);
+    final result = await c.pairFriendFromQr(raw);
     if (!mounted) return;
-    if (added != null) {
+
+    if (result.friend != null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Đã kết nối chia sẻ vị trí 2 chiều với ${added.name}!'),
+          content: Text(
+            'Đã kết nối 2 chiều với ${result.friend!.name}! Cả 2 máy đều tự hiển thị nhau.',
+          ),
         ),
       );
-      c.switchTab(0, focusFriendId: added.id);
+      c.switchTab(0, focusFriendId: result.friend!.id);
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Mã QR không hợp lệ hoặc trùng mã của bạn.')),
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Không thể kết nối bạn bè'),
+          content: Text(
+            result.errorMessage ?? 'Mã QR không hợp lệ.',
+            style: const TextStyle(fontSize: 13),
+          ),
+          actions: [
+            if (!c.supabaseConnected)
+              FilledButton(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  c.switchTab(4);
+                },
+                child: const Text('Mở Hồ sơ kết nối Supabase'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Đóng'),
+            ),
+          ],
+        ),
       );
     }
     Future.delayed(const Duration(seconds: 2), () => _handling = false);
@@ -72,6 +107,32 @@ class _QrScanScreenState extends State<QrScanScreen> {
       ),
       body: Column(
         children: [
+          if (!c.supabaseConnected)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.amber.withAlpha(35),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.amber),
+              ),
+              child: Row(
+                children: [
+                  const Text('⚠️ '),
+                  const Expanded(
+                    child: Text(
+                      'Cần kết nối Supabase trong Hồ sơ để 2 máy tự đồng bộ bạn bè 2 chiều khi quét QR.',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => c.switchTab(4),
+                    child: const Text('Cài đặt', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ),
+            ),
           Expanded(
             flex: 3,
             child: Padding(

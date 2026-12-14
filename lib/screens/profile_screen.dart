@@ -7,6 +7,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../models/models.dart';
 import '../services/app_controller.dart';
+import 'avatar_crop_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
   final AppController controller;
@@ -17,7 +18,7 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
-  static const _emojis = ['KL', '🏍️', '😎', '🦊', '🚀', '⚡', '🎧'];
+  static const _emojis = ['PM', '🏍️', '😎', '🦊', '🚀', '⚡', '🎧'];
   static const _colors = [
     0xFF2563EB,
     0xFF7C3AED,
@@ -54,77 +55,180 @@ class _ProfileScreenState extends State<ProfileScreen> {
     try {
       final XFile? file = await _picker.pickImage(
         source: ImageSource.gallery,
-        maxWidth: 512,
-        imageQuality: 85,
+        maxWidth: 1600,
+        imageQuality: 92,
       );
-      if (file != null) {
-        await c.updateProfile(c.profile.copyWith(avatarImagePath: file.path));
+      if (file == null || !mounted) return;
+
+      // Open 1:1 Zoom In/Out & Crop screen before applying avatar
+      final String? croppedPath = await Navigator.push<String>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => AvatarCropScreen(imageFile: File(file.path)),
+        ),
+      );
+      if (croppedPath != null) {
+        await c.updateProfile(c.profile.copyWith(avatarImagePath: croppedPath));
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Đã cập nhật ảnh đại diện mới!')),
+            const SnackBar(content: Text('Đã cập nhật ảnh đại diện 1:1 mới!')),
           );
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Không chọn được ảnh: $e')),
+        );
+      }
+    }
   }
 
   void _openSupabaseDialog() {
     final urlCtrl = TextEditingController(text: c.supabaseUrl ?? '');
     final keyCtrl = TextEditingController(text: c.supabaseAnonKey ?? '');
+    bool testing = false;
+    String? liveError = c.supabaseLastError;
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          title: const Text('Kết nối Supabase (Đồng bộ 2 chiều)'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Dán Project URL & Anon Public Key (từ Supabase → Project Settings → API) và nhớ chạy file supabase/schema.sql trong SQL Editor.',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: urlCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Supabase Project URL',
+                    hintText: 'https://xxxx.supabase.co',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: keyCtrl,
+                  maxLines: 2,
+                  decoration: const InputDecoration(
+                    labelText: 'Supabase Anon Key',
+                    hintText: 'eyJhbGciOi...',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                if (liveError != null && liveError!.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.red.withAlpha(25),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.red.withAlpha(130)),
+                    ),
+                    child: Text(
+                      'Lỗi thực tế:\n$liveError',
+                      style: const TextStyle(fontSize: 12, color: Colors.red),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: testing ? null : () => Navigator.pop(ctx),
+              child: const Text('Đóng'),
+            ),
+            FilledButton(
+              onPressed: testing
+                  ? null
+                  : () async {
+                      setDlgState(() {
+                        testing = true;
+                        liveError = null;
+                      });
+                      final err =
+                          await c.connectSupabase(urlCtrl.text, keyCtrl.text);
+                      if (!ctx.mounted) return;
+                      if (err == null) {
+                        Navigator.pop(ctx);
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              '✅ Kết nối Supabase thành công! Quét QR sẽ tự đồng bộ 2 chiều.',
+                            ),
+                          ),
+                        );
+                      } else {
+                        setDlgState(() {
+                          testing = false;
+                          liveError = err;
+                        });
+                      }
+                    },
+              child: testing
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Text('Lưu & Kiểm tra'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openMapboxTokenDialog() {
+    final ctrl = TextEditingController(text: c.mapboxToken);
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Kết nối Supabase (Tùy chọn)'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'Dán SUPABASE_URL và ANON_KEY miễn phí để bật đồng bộ vị trí & chat realtime giữa nhiều máy.',
-              style: TextStyle(fontSize: 12),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: urlCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Supabase Project URL',
-                hintText: 'https://xxxx.supabase.co',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: keyCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Supabase Anon Key',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
-            ),
-          ],
+        title: const Text('Nhập Mapbox Public Token'),
+        content: TextField(
+          controller: ctrl,
+          decoration: const InputDecoration(
+            labelText: 'Access Token (pk.ey...)',
+            border: OutlineInputBorder(),
+            isDense: true,
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Đóng'),
+            child: const Text('Hủy'),
           ),
           FilledButton(
             onPressed: () async {
-              final ok = await c.connectSupabase(urlCtrl.text, keyCtrl.text);
+              await c.setMapboxToken(ctrl.text);
               if (ctx.mounted) {
                 Navigator.pop(ctx);
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
                     content: Text(
-                      ok
-                          ? 'Kết nối Supabase Realtime thành công!'
-                          : 'Không kết nối được Supabase — kiểm tra lại URL/Key.',
+                      ctrl.text.trim().isEmpty
+                          ? 'Đã xóa Mapbox Token.'
+                          : 'Đã bật bản đồ Mapbox HD!',
                     ),
                   ),
                 );
               }
             },
-            child: const Text('Lưu & Kết nối'),
+            child: const Text('Lưu'),
           ),
         ],
       ),
@@ -157,8 +261,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
           IconButton(
             tooltip: 'Cấu hình Supabase Cloud',
             icon: Icon(
-              c.supabaseConnected ? Icons.cloud_done : Icons.cloud_outlined,
-              color: c.supabaseConnected ? Colors.green : null,
+              c.supabaseConnected ? Icons.cloud_done : Icons.cloud_off,
+              color: c.supabaseConnected ? Colors.green : Colors.amber,
             ),
             onPressed: _openSupabaseDialog,
           ),
@@ -167,7 +271,66 @@ class _ProfileScreenState extends State<ProfileScreen> {
       body: ListView(
         padding: const EdgeInsets.all(14),
         children: [
-          // 1. Name & Avatar Card
+          // 0. Supabase Connection Diagnostics Card
+          _sectionCard(
+            theme,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      c.supabaseConnected ? Icons.cloud_done : Icons.cloud_off,
+                      color: c.supabaseConnected ? Colors.green : Colors.orange,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        c.supabaseConnected
+                            ? 'Đã kết nối Supabase (Đồng bộ 2 chiều)'
+                            : 'Chưa kết nối máy chủ Supabase',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                    FilledButton.tonal(
+                      onPressed: _openSupabaseDialog,
+                      child: Text(
+                        c.supabaseConnected ? 'Cài đặt' : 'Kết nối',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+                if (c.supabaseLastError != null &&
+                    c.supabaseLastError!.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'Chi tiết lỗi: ${c.supabaseLastError}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: theme.colorScheme.error,
+                    ),
+                  ),
+                ] else if (c.supabaseConnected) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Sẵn sàng quét QR kết bạn 2 chiều, chia sẻ GPS và chat giữa nhiều máy.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 12),
+
+          // 1. Name & Avatar Editor (with 1:1 Zoom & Crop)
           _sectionCard(
             theme,
             child: Column(
@@ -221,14 +384,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     const Text(
-                      'Đặt Avatar (Icon / Màu / Ảnh máy)',
+                      'Đặt Avatar (Icon / Màu / Ảnh 1:1)',
                       style:
                           TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                     ),
                     TextButton.icon(
                       onPressed: _pickAvatarPhoto,
-                      icon: const Icon(Icons.photo_library_outlined, size: 16),
-                      label: const Text('Chọn ảnh',
+                      icon: const Icon(Icons.crop, size: 16),
+                      label: const Text('Chọn & Cắt ảnh 1:1',
                           style: TextStyle(fontSize: 12)),
                     ),
                   ],
@@ -296,7 +459,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                               fontWeight: FontWeight.bold, fontSize: 14),
                         ),
                         Text(
-                          'Cố định theo profile để bạn bè quét kết nối',
+                          'Bạn bè quét mã này -> Cả 2 tự động kết bạn',
                           style: TextStyle(fontSize: 12),
                         ),
                       ],
@@ -354,7 +517,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           ),
                           const SizedBox(height: 6),
                           const Text(
-                            'Đưa mã này cho bạn bè quét để bật chia sẻ vị trí 2 chiều.',
+                            'Người kia chỉ cần quét 1 lần, máy bạn cũng tự hiện người kia.',
                             style: TextStyle(fontSize: 12),
                           ),
                           const SizedBox(height: 8),
@@ -385,7 +548,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
           const SizedBox(height: 12),
 
-          // 3. Location Sharing Policy (Always vs While Using)
+          // 3. Location Sharing Policy
           _sectionCard(
             theme,
             child: Column(
@@ -440,7 +603,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
           const SizedBox(height: 12),
 
-          // 4. Privacy History Toggle + Background GPS + External Maps Default
+          // 4. Privacy History Toggle + Background GPS + Mapbox Key
           _sectionCard(
             theme,
             child: Column(
@@ -488,20 +651,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text(
-                    'Ứng dụng tìm đường mặc định',
+                    'Mapbox Token HD (Tùy chọn)',
                     style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                   ),
                   subtitle: Text(
-                    p.defaultExternalMap == null
-                        ? 'Luôn hỏi chọn Apple Maps / Google Maps'
-                        : (p.defaultExternalMap == ExternalMapApp.apple
-                            ? '🍎 Apple Maps'
-                            : '🗺️ Google Maps'),
+                    c.mapboxToken.isEmpty
+                        ? 'Đang dùng bản đồ Esri/Vệ tinh miễn phí không cần key'
+                        : 'Đã gắn Mapbox Token',
                     style: const TextStyle(fontSize: 12),
                   ),
                   trailing: TextButton(
-                    onPressed: () => c.setDefaultExternalMap(null),
-                    child: const Text('Luôn hỏi'),
+                    onPressed: _openMapboxTokenDialog,
+                    child: const Text('Nhập key'),
                   ),
                 ),
               ],

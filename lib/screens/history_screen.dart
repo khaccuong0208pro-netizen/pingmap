@@ -6,6 +6,7 @@ import 'package:flutter_map/flutter_map.dart';
 import '../models/models.dart';
 import '../services/app_controller.dart';
 import '../services/recap_export_service.dart';
+import '../widgets/ping_map_tiles.dart';
 
 class HistoryScreen extends StatefulWidget {
   final AppController controller;
@@ -105,6 +106,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
       builder: (_) => _MotoRecapStudioSheet(
         points: pts,
         stays: stays,
+        mapStyle: c.mapStyle,
+        mapboxToken: c.mapboxToken,
         ownerName: _selectedPersonId == 'me'
             ? c.profile.displayName
             : (c.friends.where((f) => f.id == _selectedPersonId).isNotEmpty
@@ -300,9 +303,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
             initialZoom: 14.2,
           ),
           children: [
-            TileLayer(
-              urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-              userAgentPackageName: 'com.pingmap.app',
+            ...PingMapTiles.buildLayers(
+              style: c.mapStyle,
+              mapboxToken: c.mapboxToken,
             ),
             if (tracks.length >= 2)
               PolylineLayer(
@@ -591,12 +594,16 @@ class _HistoryScreenState extends State<HistoryScreen> {
 class _MotoRecapStudioSheet extends StatefulWidget {
   final List<TrackPoint> points;
   final List<StayRecord> stays;
+  final PingMapStyle mapStyle;
+  final String mapboxToken;
   final String ownerName;
   final double totalKm;
 
   const _MotoRecapStudioSheet({
     required this.points,
     required this.stays,
+    required this.mapStyle,
+    required this.mapboxToken,
     required this.ownerName,
     required this.totalKm,
   });
@@ -709,10 +716,9 @@ class _MotoRecapStudioSheetState extends State<_MotoRecapStudioSheet>
                             initialZoom: 13.8,
                           ),
                           children: [
-                            TileLayer(
-                              urlTemplate:
-                                  'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                              userAgentPackageName: 'com.pingmap.app',
+                            ...PingMapTiles.buildLayers(
+                              style: widget.mapStyle,
+                              mapboxToken: widget.mapboxToken,
                             ),
                             PolylineLayer(
                               polylines: [
