@@ -4,10 +4,21 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Chọn bản cần build (ipa / apk / both)'
+        required: true
+        default: 'ipa'
+        type: choice
+        options:
+          - ipa
+          - apk
+          - both
 
 jobs:
   build-android-apk:
     name: Build Android APK
+    if: inputs.target == 'apk' || inputs.target == 'both'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source
@@ -52,6 +63,7 @@ jobs:
 
   build-ios-unsigned-ipa:
     name: Build iOS Unsigned IPA (ready to self-sign)
+    if: github.event_name == 'push' || inputs.target == 'ipa' || inputs.target == 'both'
     runs-on: macos-15-intel
     steps:
       - name: Checkout source
@@ -63,13 +75,17 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Generate fresh iOS wrapper, Podfile & apply PingMap Info.plist
+      - name: Generate fresh iOS wrapper & apply PingMap Info.plist
         run: |
           flutter create . --platforms=ios --org com.pingmap --project-name pingmap
           flutter pub get
           flutter build ios --config-only --no-codesign || true
           python3 native_overlays/ios/patch_ios_plist.py
-          cd ios && pod install --repo-update && cd ..
+          if [ -f ios/Podfile ]; then
+            cd ios && pod install --repo-update && cd ..
+          else
+            echo "Flutter SwiftPM active (no Podfile needed)"
+          fi
 
       - name: Build iOS Release (No Codesign) & Package Unsigned IPA
         env:
